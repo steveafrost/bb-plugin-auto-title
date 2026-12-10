@@ -11,13 +11,16 @@ import { createTitleContext, titleMessages } from "../title-context";
 vi.mock("../routes", async (importOriginal) => ({
   ...await importOriginal<typeof import("../routes")>(), createRoutes: vi.fn(),
 }));
-const completion = vi.fn<(input: string) => Promise<string>>();
+const completion = vi.fn<(input: string, signal?: AbortSignal) => Promise<string>>();
+const activeHelpers = new Set<string>();
 vi.mocked(createRoutes).mockReturnValue({
-  complete: async (input) => parseDecision(await completion(input)),
+  complete: async (input, signal) => parseDecision(await completion(input, signal)),
   choices: async () => [],
+  serviceStatus: async () => ({ ready: true }),
+  isActiveHelper: (threadId) => activeHelpers.has(threadId),
 });
 const replacement = JSON.stringify({ verdict: "replace", title: "Check the title" });
-afterEach(() => completion.mockReset());
+afterEach(() => { completion.mockReset(); activeHelpers.clear(); });
 
 const thread = makeThreadResponse({ id: "test-thread" });
 const key = `thread:${thread.id}`;
@@ -30,7 +33,8 @@ const requests = (count: number, from = 1) => Array.from({ length: count }, (_, 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose(); });
 
-async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle: string | null = null) {
+type ThreadsOverride = Partial<Pick<BbPluginApi["sdk"]["threads"], "list" | "stop" | "delete">>;
+async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle: string | null = null, threads: ThreadsOverride = {}) {
   const rows = [...initial];
   completion.mockResolvedValue(replacement);
   let current = { ...thread, title: initialTitle };
@@ -44,7 +48,7 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
       .slice(0, Number(args.limit)));
   let host = createFakePluginHost({
     pluginId: "auto-title",
-    sdk: { threads: { list: async () => [thread], events: { list: eventList }, get: async () => current, update } },
+    sdk: { threads: { list: async () => [thread], ...threads, events: { list: eventList }, get: async () => current, update } },
   });
   plugin(host.bb);
   cleanup.push(() => host.harness.lifecycle.dispose());
@@ -58,7 +62,8 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
     },
     setOrigin(originPluginId: string) { current = { ...current, originPluginId }; },
     rename(title: string) { current = { ...current, title }; },
-    retitle: () => host.harness.behavior.runCli(["retitle", thread.id]),
+    retitle: (signal?: AbortSignal) => host.harness.behavior.runCli(["retitle", thread.id], signal ? { signal } : undefined),
+    startReconcile: () => host.harness.behavior.runService("reconcile"),
     get bb() { return host.bb; },
     get harness() { return host.harness; },
     async reload() { host = await host.harness.lifecycle.reload(plugin); },
@@ -278,6 +283,110 @@ describe("Auto Title", () => {
     await f.emit(10);
     expect(f.update).not.toHaveBeenCalled();
     expect(JSON.stringify(f.harness.logEntries)).toContain("Invalid title verdict");
+  });
+
+  it("stops startup reconciliation at once when its signal aborts during a title check", async () => {
+    const f = await fixture(requests(9));
+    await f.reconcile();
+    f.rows.push(request(10));
+    let seen: AbortSignal | undefined;
+    completion.mockImplementationOnce((_input, signal) => new Promise((_resolve, reject) => {
+      seen = signal;
+      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    }));
+    const run = f.startReconcile();
+    await vi.waitFor(() => expect(seen).toBeDefined());
+    run.controller.abort();
+    await run.done;
+    expect(seen!.aborted).toBe(true);
+    expect(f.update).not.toHaveBeenCalled();
+    const logs = JSON.stringify(f.harness.logEntries);
+    expect(logs.match(/startup reconciliation complete/g)).toHaveLength(1);
+    expect(logs).not.toContain("after error");
+    // The plugin keeps running: the next milestone is still checked.
+    f.rows.push(...requests(10, 11));
+    await f.emit(20);
+    expect(f.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes orphaned hidden helpers on startup and leaves active helpers and other threads", async () => {
+    const helper = (id: string, extra: Record<string, unknown> = {}) =>
+      makeThreadResponse({ id, originPluginId: "auto-title", visibility: "hidden", title: "Auto Title helper", ...extra });
+    const stop = vi.fn(async () => ({}) as never);
+    const remove = vi.fn(async () => ({}) as never);
+    activeHelpers.add("active");
+    const f = await fixture(requests(9), null, {
+      list: async () => [thread, helper("orphan"), helper("active"), helper("visible", { visibility: "visible" }),
+        helper("renamed", { title: "Something else" }), helper("deleted", { deletedAt: 1 }), helper("foreign", { originPluginId: "other" })] as never,
+      stop, delete: remove,
+    });
+    await f.reconcile();
+    expect(stop).toHaveBeenCalledExactlyOnceWith({ threadId: "orphan" });
+    expect(remove).toHaveBeenCalledExactlyOnceWith({ threadId: "orphan", childThreadsConfirmed: true });
+    expect(JSON.stringify(f.harness.logEntries)).toContain("removed orphaned provider helper orphan");
+  });
+
+  it("records a service title on a message between milestones, so it outlives its receipt", async () => {
+    const f = await fixture(requests(1));
+    await f.reconcile();
+    f.rename(await f.service());
+    f.rows.push(request(2));
+    await f.emit(2);
+    expect(await f.bb.storage.kv.get(key)).toMatchObject({ sequence: 2, title: { lastMachineTitle: "Check the title", protected: false } });
+    await f.bb.storage.kv.set("service-titles:v1", []);
+    f.rows.push(...requests(8, 3));
+    completion.mockResolvedValueOnce('{"verdict":"replace","title":"Solar charging system"}');
+    await f.emit(10);
+    expect(JSON.parse(completion.mock.lastCall![0])).toMatchObject({ title: "Check the title", force: false });
+    expect(f.update).toHaveBeenCalledExactlyOnceWith({ threadId: thread.id, title: "Solar charging system" });
+  });
+
+  it("records a service title on reconciliation without a new message, and protects a hand rename", async () => {
+    const f = await fixture(requests(1));
+    await f.reconcile();
+    f.rename(await f.service());
+    await f.reconcile();
+    expect(await f.bb.storage.kv.get(key)).toEqual({ sequence: 1, count: 1, milestone: 0, interval: 10, titlePolicy: 3, title: { lastMachineTitle: "Check the title", protected: false } });
+    f.rename("A hand title");
+    await f.reconcile();
+    expect(await f.bb.storage.kv.get(key)).toMatchObject({ title: { lastMachineTitle: "Check the title", protected: true, protectedAt: expect.any(Number) } });
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
+  it("adopts a service title written during the model call instead of protecting it", async () => {
+    const f = await fixture(requests(9));
+    await f.reconcile();
+    completion.mockImplementationOnce(async () => {
+      f.rename(await f.service());
+      return '{"verdict":"replace","title":"Solar charging system"}';
+    });
+    f.rows.push(request(10));
+    await f.emit(10);
+    expect(f.update).not.toHaveBeenCalled();
+    const stored = await f.bb.storage.kv.get(key) as { title: Record<string, unknown> };
+    expect(stored.title).toEqual({ lastMachineTitle: "Check the title", protected: false });
+    // The thread is not locked out: the next milestone can replace the title.
+    f.rows.push(...requests(10, 11));
+    completion.mockResolvedValueOnce('{"verdict":"replace","title":"Solar charging system"}');
+    await f.emit(20);
+    expect(f.update).toHaveBeenCalledExactlyOnceWith({ threadId: thread.id, title: "Solar charging system" });
+  });
+
+  it("registers a status check with the title service", async () => {
+    const f = await fixture();
+    expect(await f.harness.registrations.aiServiceRegistrations[0]!.status!()).toEqual({ ready: true });
+  });
+
+  it("stops a CLI retitle when its signal aborts, without writing a title", async () => {
+    const f = await fixture(requests(9));
+    const controller = new AbortController();
+    completion.mockImplementationOnce(async () => { controller.abort(); return replacement; });
+    expect((await f.retitle(controller.signal)).exitCode).not.toBe(0);
+    expect(f.update).not.toHaveBeenCalled();
+    expect((await f.retitle(controller.signal)).exitCode).not.toBe(0);
+    expect(completion).toHaveBeenCalledTimes(1);
+    expect((await f.retitle()).exitCode).toBe(0);
+    expect(f.update).toHaveBeenCalledTimes(1);
   });
 
   it("bounds the context while retaining the opening, middle and recent messages", () => {

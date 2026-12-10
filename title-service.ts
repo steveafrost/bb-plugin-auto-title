@@ -18,7 +18,7 @@ function deadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-export function createTitleService(bb: BbPluginApi, lifetime: AbortSignal, complete: ReturnType<typeof createRoutes>["complete"]) {
+export function createTitleService(bb: BbPluginApi, lifetime: AbortSignal, complete: ReturnType<typeof createRoutes>["complete"], status: () => ReturnType<ReturnType<typeof createRoutes>["serviceStatus"]>) {
   const kv = bb.storage.kv;
   let pending = Promise.resolve();
   async function receipts(now: number) {
@@ -40,6 +40,8 @@ export function createTitleService(bb: BbPluginApi, lifetime: AbortSignal, compl
   const declaration: PluginAiServiceDeclaration = {
     id: "auto-title",
     displayName: "Auto Title",
+    // BB calls this while it builds its AI services view; `status` must not read that view.
+    status,
     async complete(prompt, { signal }) {
       if (!prompt.startsWith(HEADING)) throw new Error("Auto Title only handles BB thread-title prompts");
       const body = prompt.split("\nTask:\n", 2)[1] ?? "";
