@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { experimental_PluginRpcCallError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { parseDecision, SYSTEM } from "./model";
 
@@ -8,6 +8,12 @@ const CLOUD_PLUGIN = "bb-ai";
 const COMPLETION = z.object({ text: z.string() });
 const CUSTOM_REPLY = z.object({ choices: z.array(z.object({ message: z.object({ content: z.string() }) })).min(1) });
 const CLOUD_RPC = { pluginId: "bb-account", method: "bb-account.v1.fetch" };
+const ACCOUNT_STATUS_RPC = { pluginId: "bb-account", method: "bb-account.v1.status" };
+const ACCOUNT_STATUS = z.object({ state: z.string() });
+const CLOUD_OVERVIEW = z.object({ enabled: z.boolean(), status: z.object({ ready: z.boolean(), message: z.string().optional() }) });
+const CLOUD_READY_TTL = 30_000;
+// BB's shared Personal project: a helper there mounts no project checkout.
+const PERSONAL_PROJECT = "proj_personal";
 const INVENTORY_TTL = 10_000;
 const STATUS_TIMEOUT = 1_500;
 const CLEANUP_TIMEOUT = 2_000;
@@ -56,12 +62,24 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** A short reason for the log: no model output, prompt, or remote payload. */
+const timedOut = (error: unknown) => error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+// The only messages that reach the log as written: this plugin made all of them.
+const SAFE_REASONS = new Set(["Custom completion failed", "Custom completion returned an invalid response", "Custom model is not configured",
+  "Cloud completion failed", "No fast chat model", "Expected replacement", "Invalid title verdict", "Helper did not complete",
+  "Provider helper could not start", "No host available for an isolated provider helper",
+  "Provider does not offer an automatic helper permission mode", "No small model available on the thread provider"]);
+
+/**
+ * A short reason for the log: no model output, prompt, or remote payload. An
+ * error from another plugin or a remote service becomes a fixed category,
+ * because its message is untrusted text.
+ */
 function reason(error: unknown): string {
   if (error instanceof z.ZodError || error instanceof SyntaxError) return "invalid response";
-  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "timed out";
-  if (error instanceof Error && error.message) return error.message.split("\n", 1)[0]!.slice(0, 160);
-  return "unknown error";
+  if (timedOut(error)) return "timed out";
+  if (error instanceof experimental_PluginRpcCallError) return "plugin error";
+  if (error instanceof Error && (SAFE_REASONS.has(error.message) || /^Custom completion failed \(HTTP \d{3}\)$/.test(error.message))) return error.message;
+  return "plugin error";
 }
 
 export async function bounded<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
@@ -78,13 +96,15 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
   const pluginId = bb.pluginId;
   const activeHelpers = new Set<string>();
   let cached: { at: number; value: Awaited<ReturnType<typeof discover>> } | undefined;
+  let cloudReadyAt: number | undefined;
 
   // A title check reuses a recent result for as long as BB caches service
   // status; the picker and the CLI always ask again.
   async function inventory(signal: AbortSignal, fresh = false) {
     if (!fresh && cached && Date.now() - cached.at < INVENTORY_TTL) return cached.value;
     const value = await discover(signal);
-    if (value.cloud || value.discovered.length) cached = { at: Date.now(), value };
+    // A view that failed or timed out is partial: keep it out of the cache.
+    if (value.viewOk && (value.cloud || value.discovered.length)) cached = { at: Date.now(), value };
     return value;
   }
 
@@ -104,7 +124,7 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       return { id: `plugin:${method.pluginId}`, pluginId: method.pluginId, name: method.displayName,
         status, rank: ready?.automaticRank ?? Number.MAX_SAFE_INTEGER };
     }).sort((a, b) => a.rank - b.rank || a.pluginId.localeCompare(b.pluginId));
-    return { cloud, discovered };
+    return { cloud, discovered, viewOk: view !== null };
   }
 
   async function removeHelper(threadId: string) {
@@ -121,17 +141,26 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
   // Every call is bounded by `signal`, and the caller waits for the cleanup.
   async function helper(thread: Thread, prompt: string, signal: AbortSignal, explicit: boolean) {
     const { environmentId } = thread;
-    const hostId = environmentId ? (await bounded(signal, () => environments.get({ environmentId, signal }))).hostId : null;
-    if (!hostId) throw new Error("No host available for an isolated provider helper");
+    // A thread without an environment runs on a server-placed provider, which needs no host.
+    const hostId = environmentId === null ? null : (await bounded(signal, () => environments.get({ environmentId, signal }))).hostId;
+    if (environmentId !== null && !hostId) throw new Error("No host available for an isolated provider helper");
     const [catalog, available] = await bounded(signal, () => Promise.all([
-      providers.models({ hostId, providerId: thread.providerId, signal }),
-      providers.list({ hostId, signal }),
+      hostId ? providers.models({ hostId, providerId: thread.providerId, signal }) : providers.models({ providerId: thread.providerId, signal }),
+      hostId ? providers.list({ hostId, signal }) : providers.list({ signal }),
     ]));
-    const provider = available.find((candidate) => candidate.id === thread.providerId && candidate.available);
+    const provider = available.find((candidate) => candidate.id === thread.providerId && candidate.available &&
+      (hostId !== null || (candidate as { placement?: unknown }).placement === "server"));
+    if (!hostId && !provider) throw new Error("No host available for an isolated provider helper");
+    // The Personal project keeps the helper out of the thread's project checkout.
+    const environment = hostId ? { type: "host" as const, hostId, workspace: { type: "personal" as const } } : { type: "project-default" as const };
     const modes = provider?.capabilities.permissionModes ?? [];
-    const permissionMode = modes.includes("auto") ? "auto" : explicit && modes.includes("accept-edits") ? "accept-edits" : explicit && modes.includes("full") ? "full" : null;
+    // Automatic starts a helper only in "auto" mode, and only when the host does not clamp that mode lower.
+    const ceiling: string = catalog.permissionCeiling;
+    const automatic = modes.includes("auto") && (explicit || ceiling === "auto" || ceiling === "full");
+    const permissionMode = automatic ? "auto" : explicit && modes.includes("accept-edits") ? "accept-edits" : explicit && modes.includes("full") ? "full" : null;
     if (!permissionMode) throw new Error("Provider does not offer an automatic helper permission mode");
-    const candidates = catalog.models.filter((model) => /(?:^|[-./])(?:haiku|mini|flash|nano|small)(?:[-./]|$)/i.test(model.id));
+    const SMALL = /(?:^|[-./])(?:haiku|mini|flash|nano|small)(?:[-./]|$)/i;
+    const candidates = catalog.models.filter((model) => SMALL.test(model.model ?? model.id) || SMALL.test(model.id));
     const small = candidates.find((model) => model.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none")) ?? candidates[0];
     if (!small) throw new Error("No small model available on the thread provider");
     // Ask only for a reasoning level the provider lists.
@@ -141,8 +170,8 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       : wantsNone && levels.includes("none") ? "none" : levels.includes("low") ? "low" : levels[0];
     signal.throwIfAborted();
     // No workspace or parent notifications; the explicit title bypasses BB's title service.
-    const spawning = threads.spawn({ projectId: thread.projectId, environment: { type: "host", hostId, workspace: { type: "unmanaged", path: null } },
-      providerId: thread.providerId, model: small.id, ...(reasoningLevel ? { reasoningLevel } : {}), permissionMode, origin: "plugin", originPluginId: pluginId,
+    const spawning = threads.spawn({ projectId: PERSONAL_PROJECT, environment,
+      providerId: thread.providerId, model: small.model ?? small.id, ...(reasoningLevel ? { reasoningLevel } : {}), permissionMode, origin: "plugin", originPluginId: pluginId,
       visibility: "hidden", title: helperTitle, parentNotifications: "off", pluginMetadata: { helper: true },
       ...(thread.archivedAt === null ? { lifecycleOwnerThreadId: thread.id } : {}), prompt: `Do not call any tools. Reply only with the title verdict.\n\n${prompt}` }).then((spawned) => {
       activeHelpers.add(spawned.id);
@@ -164,7 +193,10 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       bb.log.info(`Auto Title started hidden provider helper ${child.id}`);
       for (;;) {
         const current = await bounded(signal, () => threads.get({ threadId: child.id, signal }));
-        if (current.status === "error" || current.deletedAt !== null) throw new Error("Helper did not complete");
+        // An archived helper, or one that waits for an answer, can never finish.
+        // The SDK 0.6.157 types do not list `hasPendingInteraction` on this DTO; BB 0.52 sends it.
+        const waiting = (current as { hasPendingInteraction?: boolean }).hasPendingInteraction === true;
+        if (current.status === "error" || current.deletedAt != null || current.archivedAt != null || waiting) throw new Error("Helper did not complete");
         if (current.status === "idle") {
           const result = await bounded(signal, () => threads.output({ threadId: child.id, signal }));
           return result.output ?? "";
@@ -203,10 +235,36 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
     const methods = await bounded(signal, () => plugins.experimental_discoverRpc({ signal })).catch(() => []);
     const chats = (id: string) => id !== pluginId && id !== CLOUD_PLUGIN &&
       [CHAT, MODELS].every((name) => methods.some((method) => method.pluginId === id && method.method === name));
-    const cloud = methods.some((method) => method.pluginId === CLOUD_RPC.pluginId && method.method === CLOUD_RPC.method);
     if (source.startsWith("plugin:")) return chats(source.slice("plugin:".length)) ? { ready: true } : { ready: false, message: "Selected plugin route is not available" };
+    if (source === "automatic" && methods.some((method) => chats(method.pluginId))) return { ready: true };
+    // BB Cloud now decides. A discoverable fetch RPC is not enough: the
+    // account must be signed in and Cloud AI must be on.
+    const cloud = methods.some((method) => method.pluginId === CLOUD_RPC.pluginId && method.method === CLOUD_RPC.method) && await cloudReady(signal);
     if (source === "cloud") return cloud ? { ready: true } : { ready: false, message: "BB Cloud is not available" };
-    return cloud || methods.some((method) => chats(method.pluginId)) ? { ready: true } : { ready: false, message: "No fast title route available" };
+    return cloud ? { ready: true } : { ready: false, message: "No fast title route available" };
+  }
+
+  /**
+   * Whether BB Cloud can serve a title. The account status is local state.
+   * The `bb-ai` overview never reads `system.aiServices`; it answers at once
+   * when Cloud AI is off, and fetches remote usage when it is on.
+   */
+  async function cloudReady(signal: AbortSignal): Promise<boolean> {
+    try {
+      const account = await bounded(signal, () => plugins.callRpc({ ...ACCOUNT_STATUS_RPC, input: null, outputSchema: ACCOUNT_STATUS, signal }));
+      if (account.state !== "signed-in") return false;
+    } catch { return false; }
+    if (cloudReadyAt !== undefined && Date.now() - cloudReadyAt < CLOUD_READY_TTL) return true;
+    try {
+      const overview = await bounded(signal, () => plugins.callRpc({ pluginId: CLOUD_PLUGIN, method: "overview", input: null, outputSchema: CLOUD_OVERVIEW, signal }));
+      const ready = overview.enabled && overview.status.ready;
+      // Only a ready result is cached, so turning Cloud AI on shows at once.
+      cloudReadyAt = ready ? Date.now() : undefined;
+      return ready;
+    } catch (error) {
+      // Signed in, and only the remote usage read was slow: Cloud AI is on.
+      return timedOut(error);
+    }
   }
 
   async function complete(input: string, callerSignal: AbortSignal, thread?: Thread) {
@@ -231,19 +289,22 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       }
     }
     if ((auto || source === "custom") && configured(settings)) {
-      const decision = await attempt("custom", (budget) => customCompletion(settings, prompt, budget), thread ? 8_000 : auto ? 1_200 : 3_300);
+      const decision = await attempt("custom", (budget) => customCompletion(settings, prompt, budget), thread ? 8_000 : auto ? 2_000 : 5_000);
       if (decision) return decision;
     }
     if (auto || source === "cloud" || source.startsWith("plugin:")) {
-      const { cloud, discovered } = await inventory(AbortSignal.any([signal, AbortSignal.timeout(thread ? 3_000 : 1_500)]));
+      const { cloud, discovered } = await inventory(AbortSignal.any([signal, AbortSignal.timeout(thread ? 3_000 : 2_500)]));
+      // Each upstream timeout equals the local budget, so no request outlives its abort.
+      const cloudTimeout = thread ? 5_000 : auto ? 3_500 : 5_500;
+      const pluginTimeout = thread ? 9_000 : 5_000;
       if ((auto || source === "cloud") && cloud?.status.ready) {
         const decision = await attempt("cloud", async (budget) => {
           const result = await plugins.callRpc({ ...CLOUD_RPC, signal: budget,
-            input: { target: "api", method: "POST", path: "/api/ai/v1/complete", body: { prompt }, timeoutMs: 4500 },
+            input: { target: "api", method: "POST", path: "/api/ai/v1/complete", body: { prompt }, timeoutMs: cloudTimeout },
             outputSchema: z.object({ status: z.number(), body: z.unknown() }) });
           if (result.status !== 200) throw new Error("Cloud completion failed");
           return COMPLETION.parse(result.body).text;
-        }, thread ? 5_000 : auto ? 1_500 : 3_300);
+        }, cloudTimeout);
         if (decision) return decision;
       }
       for (const route of discovered) {
@@ -253,9 +314,9 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
           const model = list.models.find((m) => !m.deprecated && (!m.reasoning?.supported || m.reasoning.canDisable)) ?? list.models.find((m) => !m.deprecated);
           if (!model) throw new Error("No fast chat model");
           const result = await plugins.callRpc({ pluginId: route.pluginId, method: CHAT, signal: budget,
-            input: { model: model.id, scope: "fast_chat", prompt, maxTokens: 384, ...(model.reasoning?.canDisable ? { reasoningEffort: "none" } : {}), timeoutMs: 8000 }, outputSchema: COMPLETION });
+            input: { model: model.id, scope: "fast_chat", prompt, maxTokens: 384, ...(model.reasoning?.canDisable ? { reasoningEffort: "none" } : {}), timeoutMs: pluginTimeout }, outputSchema: COMPLETION });
           return result.text;
-        }, thread ? 9_000 : 3_300);
+        }, pluginTimeout);
         if (decision) return decision;
       }
     }

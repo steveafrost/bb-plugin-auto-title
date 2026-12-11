@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { experimental_PluginRpcCallError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, expect, it, vi } from "vitest";
 import { parseDecision } from "../model";
@@ -16,8 +16,11 @@ function fixture(settings: Partial<ModelSettings> = {}) {
   const service = (pluginId: string, rank: number, ready = true) => ({ pluginId, id: pluginId, tasks: ["thread-title"], automaticRank: rank, status: { ready } });
   const aiServices = vi.fn(async () => ({ services: [service("bb-ai", 0), service("auto-title", 1), service("not-ready", 2, false), service("faster", 3), service("slower", 4)] }));
   const plugins = ["slower", "auto-title", "faster", "not-ready"];
-  const callRpc = vi.fn(async ({ pluginId, method }: { pluginId: string; method: string }) => {
+  const cloud = { account: { state: "signed-in" } as unknown, overview: { enabled: true, status: { ready: true } } as unknown };
+  const callRpc = vi.fn(async ({ pluginId, method }: { pluginId: string; method: string; input?: unknown; signal?: AbortSignal }): Promise<unknown> => {
     calls.push(`${pluginId}/${method}`);
+    if (method === "bb-account.v1.status") return cloud.account;
+    if (pluginId === "bb-ai" && method === "overview") return cloud.overview;
     if (pluginId === "bb-account") return { status: 200, body: { text: replace } };
     if (method === "models.list") return { models: [{ id: "tiny" }] };
     return { text: replace };
@@ -28,17 +31,20 @@ function fixture(settings: Partial<ModelSettings> = {}) {
   const discover = vi.fn(async (_args?: { signal?: AbortSignal }) => plugins.flatMap((pluginId) => ["chat.complete", "models.list"].map((method) => ({ pluginId, method, displayName: pluginId }))));
   const provider: Record<string, unknown> = { id: target.providerId, available: true, capabilities: { permissionModes: ["full"] } };
   const models: Record<string, unknown>[] = [{ id: "large" }, { id: "test-mini" }];
-  const get = vi.fn(async (_args: unknown) => ({ status: "idle", deletedAt: null }));
+  const get = vi.fn(async (_args: unknown): Promise<Record<string, unknown>> => ({ status: "idle", deletedAt: null, archivedAt: null, hasPendingInteraction: false }));
+  const catalog = { models, permissionCeiling: "full" };
+  const listProviders = vi.fn(async (_args: unknown) => [provider]);
+  const listModels = vi.fn(async (_args: unknown) => catalog);
   const sdk = {
     plugins: { experimental_discoverRpc: discover, callRpc },
-    system: { aiServices }, environments: { get: async () => ({ hostId: "host" }) }, providers: { list: async () => [provider], models: async () => ({ models }) },
+    system: { aiServices }, environments: { get: async () => ({ hostId: "host" }) }, providers: { list: listProviders, models: listModels },
     threads: { spawn, stop, delete: remove, get, output: async () => ({ output: replace }) },
   };
   const warn = vi.fn<(message: string) => void>();
   const api = { pluginId: "auto-title", sdk, storage: { kv: {} }, log: { info: vi.fn(), warn } } as unknown as BbPluginApi;
   const current = { modelSource: "automatic", customUrl: "", customModel: "", ...settings };
   const routes = createRoutes(api, async () => current);
-  return { routes, calls, callRpc, spawn, stop, remove, discover, aiServices, provider, models, get, warn, api, settings: current };
+  return { routes, calls, callRpc, cloud, catalog, listProviders, listModels, spawn, stop, remove, discover, aiServices, provider, models, get, warn, api, settings: current };
 }
 
 it("tries custom, Cloud, and ranked ready plugins in order, skipping self and failures", async () => {
@@ -176,7 +182,7 @@ it("does not cache an empty inventory", async () => {
 it("waits for the helper to be stopped and deleted when the caller aborts, without finishing the poll delay", async () => {
   const f = fixture({ modelSource: "provider" });
   const active: boolean[] = [];
-  f.get.mockImplementation(async () => { active.push(f.routes.isActiveHelper("helper")); return { status: "active", deletedAt: null }; });
+  f.get.mockImplementation(async () => { active.push(f.routes.isActiveHelper("helper")); return { status: "active", deletedAt: null, archivedAt: null }; });
   f.stop.mockImplementation(() => new Promise<void>((resolve) => setTimeout(resolve, 30)));
   const controller = new AbortController();
   const started = Date.now();
@@ -198,13 +204,13 @@ it("removes a helper whose spawn lands after the caller aborted, and one that fa
   expect(f.get).not.toHaveBeenCalled();
   expect(f.remove).toHaveBeenCalledExactlyOnceWith({ threadId: "late", childThreadsConfirmed: true });
   expect(f.routes.isActiveHelper("late")).toBe(false);
-  f.get.mockResolvedValueOnce({ status: "error", deletedAt: null });
+  f.get.mockResolvedValueOnce({ status: "error", deletedAt: null, archivedAt: null });
   await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
   expect(f.remove).toHaveBeenLastCalledWith({ threadId: "helper", childThreadsConfirmed: true });
   expect(f.warn).toHaveBeenLastCalledWith("Auto Title route provider failed: Helper did not complete");
 });
 
-it("reports first-title readiness from settings and RPC discovery, never from the AI services view", async () => {
+it("reports first-title readiness from settings, RPC discovery and the BB account, never from the AI services view", async () => {
   const status = (f: ReturnType<typeof fixture>) =>
     createTitleService(f.api, signal(), f.routes.complete, () => f.routes.serviceStatus(signal())).declaration.status!();
   const none = async () => [];
@@ -230,9 +236,182 @@ it("reports first-title readiness from settings and RPC discovery, never from th
     if (discover) f.discover.mockImplementation(discover as never);
     expect(await status(f), JSON.stringify(settings)).toEqual(expected);
     expect(f.aiServices).not.toHaveBeenCalled();
-    expect(f.callRpc).not.toHaveBeenCalled();
+    // Only a BB Cloud decision asks the account and bb-ai, and it never spends a completion.
+    expect(f.calls, JSON.stringify(settings)).toEqual(discover === cloudOnly ? ["bb-account/bb-account.v1.status", "bb-ai/overview"] : []);
   }
   const f = fixture({ modelSource: "cloud" });
   await status(f);
   expect(f.discover).toHaveBeenCalledExactlyOnceWith({ signal: expect.any(AbortSignal) });
+});
+
+const cloudRpc = async () => [{ pluginId: "bb-account", method: "bb-account.v1.fetch", displayName: "BB account" }];
+const timeout = () => Object.assign(new Error("slow"), { name: "TimeoutError" });
+
+it("does not report BB Cloud ready when signed out, when Cloud AI is off, or when bb-ai is unavailable", async () => {
+  for (const source of ["cloud", "automatic"]) {
+    const message = source === "cloud" ? "BB Cloud is not available" : "No fast title route available";
+    const signedOut = fixture({ modelSource: source });
+    signedOut.discover.mockImplementation(cloudRpc as never);
+    signedOut.cloud.account = { state: "signed-out" };
+    expect(await signedOut.routes.serviceStatus(signal())).toEqual({ ready: false, message });
+    expect(signedOut.calls).toEqual(["bb-account/bb-account.v1.status"]);
+
+    const off = fixture({ modelSource: source });
+    off.discover.mockImplementation(cloudRpc as never);
+    off.cloud.overview = { enabled: false, status: { ready: false, message: "Cloud AI is off" } };
+    expect(await off.routes.serviceStatus(signal())).toEqual({ ready: false, message });
+    // A not-ready answer is not cached: turning Cloud AI on shows at the next check.
+    off.cloud.overview = { enabled: true, status: { ready: true } };
+    expect(await off.routes.serviceStatus(signal())).toEqual({ ready: true });
+
+    const unavailable = fixture({ modelSource: source });
+    unavailable.discover.mockImplementation(cloudRpc as never);
+    unavailable.callRpc.mockImplementation(async ({ method }) => {
+      if (method === "bb-account.v1.status") return { state: "signed-in" };
+      throw new experimental_PluginRpcCallError({ code: "unknown_method", message: "bb-ai is disabled" });
+    });
+    expect(await unavailable.routes.serviceStatus(signal())).toEqual({ ready: false, message });
+
+    const noAccount = fixture({ modelSource: source });
+    noAccount.discover.mockImplementation(cloudRpc as never);
+    noAccount.callRpc.mockRejectedValue(new Error("bb-account failed"));
+    expect(await noAccount.routes.serviceStatus(signal())).toEqual({ ready: false, message });
+  }
+});
+
+it("treats a slow bb-ai overview as ready when signed in, and reuses a ready overview for thirty seconds", async () => {
+  const slow = fixture({ modelSource: "cloud" });
+  slow.discover.mockImplementation(cloudRpc as never);
+  slow.callRpc.mockImplementation(async ({ method }) => {
+    if (method === "bb-account.v1.status") return { state: "signed-in" };
+    throw timeout();
+  });
+  expect(await slow.routes.serviceStatus(signal())).toEqual({ ready: true });
+
+  const f = fixture({ modelSource: "cloud" });
+  f.discover.mockImplementation(cloudRpc as never);
+  const now = vi.spyOn(Date, "now");
+  const overviews = () => f.calls.filter((call) => call === "bb-ai/overview").length;
+  try {
+    now.mockReturnValue(1_000_000);
+    await f.routes.serviceStatus(signal());
+    now.mockReturnValue(1_029_999);
+    expect(await f.routes.serviceStatus(signal())).toEqual({ ready: true });
+    expect(overviews()).toBe(1);
+    // The account is asked every time, so a sign-out shows at once.
+    f.cloud.account = { state: "signed-out" };
+    expect(await f.routes.serviceStatus(signal())).toMatchObject({ ready: false });
+    f.cloud.account = { state: "signed-in" };
+    now.mockReturnValue(1_030_000);
+    await f.routes.serviceStatus(signal());
+    expect(overviews()).toBe(2);
+  } finally { now.mockRestore(); }
+});
+
+it("reports Automatic ready from a discovered plugin route without asking BB Cloud", async () => {
+  const f = fixture();
+  f.discover.mockImplementation(async () => [...await cloudRpc(), ...["chat.complete", "models.list"].map((method) => ({ pluginId: "faster", method, displayName: "faster" }))]);
+  f.cloud.account = { state: "signed-out" };
+  expect(await f.routes.serviceStatus(signal())).toEqual({ ready: true });
+  expect(f.calls).toEqual([]);
+});
+
+it("starts a host helper in the Personal project with a personal workspace, owned by the open thread", async () => {
+  const f = fixture({ modelSource: "provider" });
+  await f.routes.complete(input, signal(), target);
+  const spawned = f.spawn.mock.lastCall![0] as Record<string, unknown>;
+  expect(spawned).toMatchObject({ projectId: "proj_personal", environment: { type: "host", hostId: "host", workspace: { type: "personal" } }, lifecycleOwnerThreadId: "target" });
+  expect(f.listModels).toHaveBeenCalledWith(expect.objectContaining({ hostId: "host" }));
+  const archived = fixture({ modelSource: "provider" });
+  await archived.routes.complete(input, signal(), makeThreadResponse({ id: "target", environmentId: "environment", archivedAt: 1 }));
+  expect(archived.spawn.mock.lastCall![0]).not.toHaveProperty("lifecycleOwnerThreadId");
+});
+
+it("starts a helper for a thread without an environment only on a server-placed provider", async () => {
+  const hostless = makeThreadResponse({ id: "target", environmentId: null });
+  const none = fixture({ modelSource: "provider" });
+  await expect(none.routes.complete(input, signal(), hostless)).rejects.toThrow("No title model");
+  expect(none.spawn).not.toHaveBeenCalled();
+  expect(none.warn).toHaveBeenLastCalledWith("Auto Title route provider failed: No host available for an isolated provider helper");
+
+  const f = fixture({ modelSource: "provider" });
+  f.provider.placement = "server";
+  expect(await f.routes.complete(input, signal(), hostless)).toMatchObject({ verdict: "replace" });
+  expect(f.spawn.mock.lastCall![0]).toMatchObject({ projectId: "proj_personal", environment: { type: "project-default" }, permissionMode: "full" });
+  expect(f.listProviders.mock.lastCall![0]).not.toHaveProperty("hostId");
+  expect(f.listModels.mock.lastCall![0]).not.toHaveProperty("hostId");
+
+  // Automatic never runs a server provider that offers only full permissions.
+  const auto = fixture();
+  auto.provider.placement = "server";
+  auto.callRpc.mockRejectedValue(new Error("Fast sources unavailable"));
+  await expect(auto.routes.complete(input, signal(), hostless)).rejects.toThrow("No title model");
+  expect(auto.spawn).not.toHaveBeenCalled();
+});
+
+it("starts an Automatic helper only in auto mode, and not when the host clamps that mode", async () => {
+  const run = async (ceiling: string, source = "automatic") => {
+    const f = fixture({ modelSource: source });
+    (f.provider.capabilities as { permissionModes: string[] }).permissionModes = ["auto", "accept-edits", "full"];
+    f.catalog.permissionCeiling = ceiling;
+    if (source === "automatic") f.callRpc.mockRejectedValue(new Error("Fast sources unavailable"));
+    await f.routes.complete(input, signal(), target).catch(() => {});
+    return (f.spawn.mock.lastCall?.[0] as { permissionMode?: string } | undefined)?.permissionMode;
+  };
+  expect(await run("full")).toBe("auto");
+  expect(await run("auto")).toBe("auto");
+  for (const clamped of ["accept-edits", "workspace-write", "readonly"]) expect(await run(clamped), clamped).toBeUndefined();
+  expect(await run("accept-edits", "provider")).toBe("auto");
+});
+
+it("matches a small model on its model name and passes that name to the helper", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/tiny-haiku" });
+  await f.routes.complete(input, signal(), target);
+  expect(f.spawn.mock.lastCall![0]).toMatchObject({ model: "vendor/tiny-haiku" });
+});
+
+it("stops the helper at once when it is archived or waits for an answer", async () => {
+  for (const state of [{ archivedAt: 1 }, { hasPendingInteraction: true }]) {
+    const f = fixture({ modelSource: "provider" });
+    f.get.mockResolvedValue({ status: "active", deletedAt: null, archivedAt: null, hasPendingInteraction: false, ...state });
+    await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
+    expect(f.get).toHaveBeenCalledTimes(1);
+    expect(f.remove).toHaveBeenCalledExactlyOnceWith({ threadId: "helper", childThreadsConfirmed: true });
+    expect(f.warn).toHaveBeenLastCalledWith("Auto Title route provider failed: Helper did not complete");
+  }
+});
+
+it("logs a fixed category, never the message of another plugin's error", async () => {
+  const f = fixture({ modelSource: "plugin:faster" });
+  f.callRpc.mockRejectedValueOnce(new experimental_PluginRpcCallError({ code: "handler_error", message: "secret remote text" }));
+  await expect(f.routes.complete(input, signal())).rejects.toThrow("No title model");
+  f.callRpc.mockRejectedValueOnce(new Error("another secret\nwith a second line"));
+  await expect(f.routes.complete(input, signal())).rejects.toThrow("No title model");
+  f.callRpc.mockRejectedValueOnce(timeout());
+  await expect(f.routes.complete(input, signal())).rejects.toThrow("No title model");
+  expect(f.warn.mock.calls).toEqual([["Auto Title route plugin:faster failed: plugin error"], ["Auto Title route plugin:faster failed: plugin error"], ["Auto Title route plugin:faster failed: timed out"]]);
+});
+
+it("does not cache an inventory whose AI services view failed", async () => {
+  const f = fixture({ modelSource: "cloud" });
+  f.aiServices.mockRejectedValueOnce(new Error("view timed out"));
+  // RPC discovery answered, so the partial result lists plugin routes but no Cloud.
+  await expect(f.routes.complete(input, signal())).rejects.toThrow("No title model");
+  expect(await f.routes.complete(input, signal())).toMatchObject({ verdict: "replace" });
+  expect(f.aiServices).toHaveBeenCalledTimes(2);
+});
+
+it("gives each upstream call the timeout of its local budget", async () => {
+  const sent = async (settings: Partial<ModelSettings>, thread?: typeof target) => {
+    const f = fixture(settings);
+    await f.routes.complete(input, signal(), thread);
+    const call = f.callRpc.mock.calls.map(([args]) => args).find(({ method }) => method === "bb-account.v1.fetch" || method === "chat.complete")!;
+    return (call.input as { timeoutMs: number }).timeoutMs;
+  };
+  expect(await sent({ modelSource: "automatic" })).toBe(3_500);
+  expect(await sent({ modelSource: "cloud" })).toBe(5_500);
+  expect(await sent({ modelSource: "cloud" }, target)).toBe(5_000);
+  expect(await sent({ modelSource: "plugin:faster" })).toBe(5_000);
+  expect(await sent({ modelSource: "plugin:faster" }, target)).toBe(9_000);
 });

@@ -1,11 +1,12 @@
 import type { BbPluginApi, PluginAiServiceDeclaration } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { formatTitle } from "./format-title";
 import type { createRoutes } from "./routes";
 
 const CACHE_KEY = "service-titles:v1";
 const MAX_RECEIPTS = 256;
 const MAX_AGE = 7 * 24 * 60 * 60_000;
+// BB 0.52 gives a title-service call eight seconds.
+const FIRST_TITLE_BUDGET = 7_000;
 const HEADING = "You create concise titles for coding tasks.\n";
 const receiptSchema = z.object({ title: z.string().max(48), at: z.number(), regenerate: z.boolean() });
 const receiptsSchema = z.array(receiptSchema).max(MAX_RECEIPTS);
@@ -50,7 +51,7 @@ export function createTitleService(bb: BbPluginApi, lifetime: AbortSignal, compl
       const task = body.split(/\n\n(?:Later messages from the user|The agent's latest replies|The thread is currently titled|Write the title)/u, 1)[0] ?? "";
       const later = /\nLater messages from the user[^\n]*:\n([\s\S]*?)(?:\n\n|$)/u.exec(body)?.[1];
       const messages = [task.slice(0, 4000), ...(later?.split("\n").slice(0, 8) ?? []).map((line) => line.slice(0, 600))];
-      const active = AbortSignal.any([signal, lifetime, AbortSignal.timeout(3_800)]);
+      const active = AbortSignal.any([signal, lifetime, AbortSignal.timeout(FIRST_TITLE_BUDGET)]);
       let title: string;
       try {
         const decision = await deadline(complete(JSON.stringify({ title: current, force: true, messages }), active), active);
@@ -61,8 +62,10 @@ export function createTitleService(bb: BbPluginApi, lifetime: AbortSignal, compl
         signal.throwIfAborted();
         lifetime.throwIfAborted();
         if (current !== null) throw new Error("Auto Title could not regenerate the title; the current title was kept");
-        title = formatTitle(task) || "New thread";
-        bb.log.warn("Auto Title used task text as a fallback title");
+        // Throw, so that BB tries its next AI service or its own fallback
+        // title. Returning prompt text here would end that chain.
+        bb.log.warn("Auto Title could not generate a first title; BB falls back to its next title source");
+        throw new Error("Auto Title could not generate a first title");
       }
       try {
         await remember(title, current !== null);

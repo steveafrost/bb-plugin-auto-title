@@ -9,7 +9,7 @@ const NOTE: CSSProperties = { fontSize: "12px", overflow: "hidden", textOverflow
 
 function ModelPicker() {
   const rpc = useRpc<typeof sourceContract>();
-  const { values } = useSettings();
+  const { values, isLoading } = useSettings();
   const [data, setData] = useState<Sources>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -39,8 +39,9 @@ function ModelPicker() {
       if (newest()) { setLoading(false); setRefreshing(false); }
     }
   }
-  // Runs on mount, and again when a setting that changes the list is edited elsewhere.
-  useEffect(() => { void refresh(); }, [values?.modelSource, values?.customUrl, values?.customModel]);
+  // Runs once when settings arrive, and again when a setting that changes the
+  // list is edited. Waiting for the settings avoids a second request on mount.
+  useEffect(() => { if (!isLoading) void refresh(); }, [isLoading, values?.modelSource, values?.customUrl, values?.customModel]);
 
   async function save(source: string) {
     const request = ++requestSeqRef.current;
@@ -51,10 +52,14 @@ function ModelPicker() {
       const result = await rpcRef.current.call("sources.set", { source });
       if (!mountedRef.current) return;
       if (requestSeqRef.current === request) setData((current) => current && { ...current, selected: result.selected });
-      void refresh();
+      // A changed setting triggers the effect above; refresh here only when it cannot.
+      if (result.selected === values?.modelSource) void refresh();
     } catch {
-      if (mountedRef.current) setError("Could not save the model source. Refresh the list and try again.");
+      // A newer request owns the error line.
+      if (mountedRef.current && requestSeqRef.current === request) setError("Could not save the model source. Refresh the list and try again.");
     } finally {
+      // The select is disabled while a save runs, so saves never overlap. A
+      // refresh that starts in between must not leave the select disabled.
       if (mountedRef.current) setBusy(false);
     }
   }

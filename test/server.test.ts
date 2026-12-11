@@ -33,7 +33,7 @@ const requests = (count: number, from = 1) => Array.from({ length: count }, (_, 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose(); });
 
-type ThreadsOverride = Partial<Pick<BbPluginApi["sdk"]["threads"], "list" | "stop" | "delete">>;
+type ThreadsOverride = Partial<Pick<BbPluginApi["sdk"]["threads"], "list" | "stop" | "delete" | "get">>;
 async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle: string | null = null, threads: ThreadsOverride = {}) {
   const rows = [...initial];
   completion.mockResolvedValue(replacement);
@@ -46,14 +46,15 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
     rows.filter((r) => r.seq > Number(args.afterSeq) &&
       (args.beforeSeq === undefined || r.seq < Number(args.beforeSeq)) && args.types?.some((type) => type === r.type))
       .slice(0, Number(args.limit)));
+  const get = vi.fn(async (_args: unknown) => current);
   let host = createFakePluginHost({
     pluginId: "auto-title",
-    sdk: { threads: { list: async () => [thread], ...threads, events: { list: eventList }, get: async () => current, update } },
+    sdk: { threads: { list: async () => [thread], events: { list: eventList }, get, update, ...threads } },
   });
   plugin(host.bb);
   cleanup.push(() => host.harness.lifecycle.dispose());
   return {
-    rows, update, eventList,
+    rows, update, eventList, get,
     service(currentTitle?: string) {
       const prompt = "You create concise titles for coding tasks.\n\nTask:\nPlan a garden irrigation schedule.\n\n" +
         (currentTitle === undefined ? "" : `The thread is currently titled "${currentTitle}". If that title still describes the task as it stands, reply with it unchanged.\n\n`) +
@@ -67,7 +68,8 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
     get bb() { return host.bb; },
     get harness() { return host.harness; },
     async reload() { host = await host.harness.lifecycle.reload(plugin); },
-    emit: (sequence: number) => host.harness.behavior.emitThreadEvent("experimental_thread.events", { thread, sequence }),
+    // BB sends the current thread DTO with each event.
+    emit: (sequence: number) => host.harness.behavior.emitThreadEvent("experimental_thread.events", { thread: current, sequence }),
     reconcile: () => host.harness.behavior.runService("reconcile").done,
   };
 }
@@ -199,14 +201,111 @@ describe("Auto Title", () => {
     expect(JSON.parse(completion.mock.lastCall![0])).toMatchObject({ title: "Solar charging system", force: false });
   });
 
-  it("falls back to task text on first-title service failure but keeps an existing title", async () => {
+  it("throws on first-title service failure, so BB can fall back, and keeps an existing title", async () => {
     const f = await fixture(requests(9));
     completion.mockRejectedValue(new Error("proxy unreachable"));
-    expect(await f.service()).toBe("Plan a garden irrigation schedule");
+    await expect(f.service()).rejects.toThrow("Auto Title could not generate a first title");
+    completion.mockResolvedValue('{"verdict":"keep","title":null}');
+    await expect(f.service()).rejects.toThrow("Auto Title could not generate a first title");
     await expect(f.service("A hand title")).rejects.toThrow("the current title was kept");
-    expect(await f.bb.storage.kv.get("service-titles:v1")).toEqual([
-      { title: "Plan a garden irrigation schedule", at: expect.any(Number), regenerate: false },
-    ]);
+    // No prompt text became a title, so there is no receipt to adopt.
+    expect(await f.bb.storage.kv.get("service-titles:v1")).toBeUndefined();
+  });
+
+  it("returns an unchanged title on Regenerate without a receipt, including one with punctuation", async () => {
+    const f = await fixture(requests(9));
+    for (const title of ["Fix the user's login bug", "Don't retry failed C# builds", "Review PR #2467839 (merge queue)"]) {
+      completion.mockResolvedValueOnce(JSON.stringify({ verdict: "replace", title }));
+      expect(await f.service(title)).toBe(title);
+    }
+    expect(await f.bb.storage.kv.get("service-titles:v1")).toBeUndefined();
+  });
+
+  it("reads the thread from the event and writes no record while a turn streams without a new message", async () => {
+    const f = await fixture(requests(3));
+    await f.emit(3);
+    const set = vi.spyOn(f.bb.storage.kv, "set");
+    const read = vi.spyOn(f.bb.storage.kv, "get");
+    f.eventList.mockClear();
+    for (const sequence of [4, 5, 6, 6, 5]) await f.emit(sequence);
+    expect(f.get).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    // A repeated or older sequence costs no read at all.
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(f.eventList.mock.calls.map(([args]) => args.afterSeq)).toEqual(["3", "4", "5"]);
+    expect(await f.bb.storage.kv.get(key)).toMatchObject({ sequence: 3, count: 3 });
+    // A new human message is counted from the in-memory cursor and written.
+    f.rows.push(request(7));
+    await f.emit(7);
+    expect(f.eventList.mock.lastCall![0].afterSeq).toBe("6");
+    expect(await f.bb.storage.kv.get(key)).toMatchObject({ sequence: 7, count: 4 });
+    // A title the service wrote is still recorded between messages.
+    f.rename(await f.service());
+    await f.emit(8);
+    expect(await f.bb.storage.kv.get(key)).toMatchObject({ sequence: 8, title: { lastMachineTitle: "Check the title", protected: false } });
+    // Without an event DTO, such as on a CLI retitle, the thread is read.
+    await f.retitle();
+    expect(f.get).toHaveBeenCalled();
+  });
+
+  it("forgets the in-memory cursor when the thread is deleted", async () => {
+    const f = await fixture(requests(3));
+    await f.emit(3);
+    await f.emit(5);
+    await f.harness.behavior.emitThreadEvent("thread.deleted", { thread });
+    expect(await f.bb.storage.kv.get(key)).toBeUndefined();
+    f.eventList.mockClear();
+    await f.emit(5);
+    expect(f.eventList.mock.calls[0]?.[0].afterSeq).toBe("0");
+  });
+
+  it("allows only a BB client to change the model source", async () => {
+    const f = await fixture();
+    const routes = vi.mocked(createRoutes).mock.results.at(-1)!.value as ReturnType<typeof createRoutes>;
+    const choices = vi.spyOn(routes, "choices").mockResolvedValue([{ id: "cloud", name: "BB Cloud", status: { ready: true } }]);
+    cleanup.push(async () => choices.mockRestore());
+    await expect(f.harness.behavior.callRpc("sources.set", { source: "cloud" }, { experimental_caller: { kind: "plugin", pluginId: "other" } }))
+      .rejects.toMatchObject({ code: "forbidden", message: "Only a BB client can change the model source" });
+    expect(await f.harness.behavior.callRpc("sources.list", null, { experimental_caller: { kind: "plugin", pluginId: "other" } })).toMatchObject({ selected: "automatic" });
+    expect(await f.harness.behavior.callRpc("sources.set", { source: "cloud" })).toEqual({ selected: "cloud" });
+    expect((await f.harness.behavior.runCli(["source", "cloud"])).exitCode).toBe(0);
+  });
+
+  it("skips archived and hidden threads on startup and removes the records of deleted threads only", async () => {
+    const other = (id: string, extra: Record<string, unknown> = {}) => makeThreadResponse({ id, ...extra });
+    const record = { sequence: 1, count: 1, interval: 10, milestone: 0, titlePolicy: 3, title: { lastMachineTitle: null, protected: false } };
+    const get = vi.fn(async ({ threadId }: { threadId: string }) => {
+      if (threadId === "deleted" || threadId === "gone") throw Object.assign(new Error("not found"), { status: 404 });
+      if (threadId === "soft-deleted") return other(threadId, { deletedAt: 1 });
+      if (threadId === "unreadable") throw new Error("server busy");
+      return other(threadId);
+    });
+    const f = await fixture(requests(9), null, {
+      list: async () => [thread, other("archived", { archivedAt: 1 }), other("hidden", { visibility: "hidden" }), other("soft-deleted", { deletedAt: 1 })] as never,
+      get: get as never,
+    });
+    const kv = f.bb.storage.kv;
+    for (const id of ["archived", "hidden", "deleted", "gone", "soft-deleted", "skipped-by-list", "unreadable"]) await kv.set(`thread:${id}`, record);
+    await kv.set("service-titles:v1", []);
+    await f.reconcile();
+    expect((await kv.list()).sort()).toEqual(["service-titles:v1", "thread:archived", "thread:hidden", "thread:skipped-by-list", "thread:test-thread", "thread:unreadable"]);
+    // Only the open thread was caught up; the archived and hidden records are untouched.
+    expect(f.eventList.mock.calls.map(([args]) => args.threadId)).toEqual([thread.id]);
+    expect(await kv.get("thread:archived")).toEqual(record);
+    expect(JSON.stringify(f.harness.logEntries)).toContain("startup reconciliation complete: 1 threads");
+  });
+
+  it("keeps every record when the startup listing is aborted", async () => {
+    const controller = new AbortController();
+    const f = await fixture(requests(9), null, {
+      list: async () => { controller.abort(); return Array.from({ length: 100 }, (_, i) => makeThreadResponse({ id: `t${i}` })) as never; },
+      get: (async () => { throw Object.assign(new Error("not found"), { status: 404 }); }) as never,
+    });
+    await f.bb.storage.kv.set("thread:deleted", { sequence: 1, count: 1, interval: 10, milestone: 0 });
+    const run = f.harness.behavior.runService("reconcile");
+    controller.signal.addEventListener("abort", () => run.controller.abort());
+    await run.done;
+    expect(await f.bb.storage.kv.get("thread:deleted")).toBeDefined();
   });
 
   it("does not adopt expired receipts or a first-title receipt for a protected thread", async () => {
@@ -309,14 +408,14 @@ describe("Auto Title", () => {
     expect(f.update).toHaveBeenCalledTimes(1);
   });
 
-  it("removes orphaned hidden helpers on startup and leaves active helpers and other threads", async () => {
+  it("removes orphaned hidden helpers on startup and leaves active, new and other threads", async () => {
     const helper = (id: string, extra: Record<string, unknown> = {}) =>
       makeThreadResponse({ id, originPluginId: "auto-title", visibility: "hidden", title: "Auto Title helper", ...extra });
     const stop = vi.fn(async () => ({}) as never);
     const remove = vi.fn(async () => ({}) as never);
     activeHelpers.add("active");
     const f = await fixture(requests(9), null, {
-      list: async () => [thread, helper("orphan"), helper("active"), helper("visible", { visibility: "visible" }),
+      list: async () => [thread, helper("orphan"), helper("active"), helper("visible", { visibility: "visible" }), helper("starting", { createdAt: Date.now() - 59_000 }),
         helper("renamed", { title: "Something else" }), helper("deleted", { deletedAt: 1 }), helper("foreign", { originPluginId: "other" })] as never,
       stop, delete: remove,
     });

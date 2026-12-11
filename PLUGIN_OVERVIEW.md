@@ -11,6 +11,6 @@ Automatic tries your custom OpenAI-compatible endpoint, BB Cloud, installed plug
 
 ## What gets renamed
 
-The plugin looks at the conversation’s overall goal, not just the last request. A debugging detour or a more specific follow-up doesn’t need a new title. If a source doesn’t answer, Auto Title leaves the current title in place. A new thread without a fast model gets shortened task text while it waits for its first check.
+The plugin looks at the conversation’s overall goal, not just the last request. A debugging detour or a more specific follow-up doesn’t need a new title. If a source doesn’t answer, Auto Title leaves the current title in place. A new thread without a fast model gets BB’s own fallback title while it waits for its first check.
 
 Existing titles are not changed on install. To replace a protected title on purpose, use BB’s **Regenerate title** action or run `bb auto-title retitle <thread-id>`. BB does not identify the thread in AI service calls, so a hand title identical to a recent generated title cannot always be distinguished.

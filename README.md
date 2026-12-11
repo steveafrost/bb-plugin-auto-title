@@ -23,9 +23,9 @@ The last command explicitly replaces a title, even a protected one, and resumes 
 1. **Custom endpoint**: enter the full OpenAI-compatible chat completions URL, model name, and optional API key in plugin settings. HTTPS is required except on localhost. The secret key stays in BB’s server-side secret settings. Anthropic Messages is not supported as a custom wire format.
 2. **BB Cloud**: uses your signed-in BB account with Cloud AI enabled and consumes its AI budget.
 3. **Installed AI plugins**: discovers compatible RPCs, skips Auto Title itself, and uses BB’s Automatic order for providers with a registered title service. Other compatible providers are sorted by plugin ID. The picker displays readiness reported by BB; RPC-only providers are listed when their methods are discoverable.
-4. **Thread provider**: uses a small model in a short hidden helper on the thread’s provider and host. It needs a host-backed target and a listed small model. The helper has no parent notifications and is stopped and deleted afterward. Providers can bill this like any other session. Automatic only starts a helper when the provider offers automatic permissions. Explicitly choosing Thread provider allows its normal permission mode; a provider can still expose tools.
+4. **Thread provider**: uses a small model in a short hidden helper on the thread’s provider. The helper runs in BB’s Personal project, on the thread’s host or on a server-placed provider, so it never mounts the project checkout. It needs a listed small model. The helper has no parent notifications and is stopped and deleted afterward. Providers can bill this like any other session. Automatic only starts a helper when the provider offers automatic permissions and the host does not restrict them. Explicitly choosing Thread provider allows its normal permission mode; a provider can still expose tools.
 
-BB gives a title-service call five seconds and does not pass a thread ID. Auto Title budgets 3.8 seconds for first-title inference and never starts a provider helper there. If no fast route answers, it returns shortened task text; later milestones can improve it. A failed milestone or built-in regeneration keeps the current title.
+BB gives a title-service call eight seconds and does not pass a thread ID. Auto Title budgets seven seconds for first-title inference and never starts a provider helper there. If no fast route answers, it reports a failure, so BB tries its next AI service or its own fallback title; later milestones can improve it. Auto Title reports BB Cloud as ready only when the BB account is signed in and Cloud AI is on. A failed milestone or built-in regeneration keeps the current title.
 
 ### Publish a compatible completion RPC
 
@@ -34,9 +34,9 @@ A plugin can opt in by exposing both methods through discoverable plugin RPCs. N
 | RPC | Input Auto Title sends | Output Auto Title reads |
 | --- | --- | --- |
 | `models.list` | `{ scope: "fast_chat" }` | `{ models: [{ id: string, deprecated?: boolean, reasoning?: { supported: boolean, canDisable: boolean } }] }` |
-| `chat.complete` | `{ model: string, scope: "fast_chat", prompt: string, maxTokens: 384, timeoutMs: 8000, reasoningEffort?: "none" }` | `{ text: string }` |
+| `chat.complete` | `{ model: string, scope: "fast_chat", prompt: string, maxTokens: 384, timeoutMs: number, reasoningEffort?: "none" }` | `{ text: string }` |
 
-The completion handler must accept plugin callers. A prompt contains bounded human text and asks for one JSON verdict: `{"verdict":"keep","title":null}` or `{"verdict":"replace","title":"New thread title"}`. Extra output fields are allowed. A wrapped JSON object is accepted, but a malformed or ambiguous response never updates a title.
+`timeoutMs` is 5000 for a first title and 9000 for a milestone check. The completion handler must accept plugin callers. A prompt contains bounded human text and asks for one JSON verdict: `{"verdict":"keep","title":null}` or `{"verdict":"replace","title":"New thread title"}`. Extra output fields are allowed. A wrapped JSON object is accepted, but a malformed or ambiguous response never updates a title.
 
 ## Title protection and inputs
 

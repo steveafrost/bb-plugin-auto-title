@@ -1,6 +1,6 @@
-import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { checkpoint, DEFAULT_INTERVAL, humanMessages, intervalSchema, stateSchema, type State } from "./counting";
-import { bounded, createRoutes, endpoint, helperTitle } from "./routes";
+import { bounded, createRoutes, endpoint, helperTitle, type Thread } from "./routes";
 import { sourceContract, sourceId } from "./contracts";
 import { z } from "zod";
 import { createTitleService } from "./title-service";
@@ -9,6 +9,8 @@ import { createTitleContext, titleMessages } from "./title-context";
 const PAGE_SIZE = 100;
 const THREAD_PREFIX = "thread:";
 const REAP_TIMEOUT = 2_000;
+// A helper younger than this may belong to a title check that is still starting.
+const HELPER_GRACE = 60_000;
 
 export default function plugin(bb: BbPluginApi) {
   const pluginId = bb.pluginId;
@@ -27,6 +29,10 @@ export default function plugin(bb: BbPluginApi) {
   const controller = new AbortController();
   const { signal } = controller;
   const pending = new Map<string, Promise<unknown>>();
+  // The newest sequence read for each thread whose stored record is current.
+  // BB sends an event each second during a turn; this map answers most of
+  // them without a storage read, and it is the cursor between writes.
+  const seenSequence = new Map<string, number>();
   const kv = bb.storage.kv;
   const { threads } = bb.sdk;
   const routes = createRoutes(bb, () => settings.get());
@@ -92,10 +98,10 @@ export default function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function checkTitle(threadId: string, state: State, force: boolean, callSignal?: AbortSignal): Promise<string | null> {
+  async function checkTitle(current: Thread, state: State, force: boolean, callSignal?: AbortSignal): Promise<string | null> {
     const active = scoped(callSignal);
+    const threadId = current.id;
     const key = THREAD_PREFIX + threadId;
-    const current = await threads.get({ threadId, signal: active });
     if (!force) {
       const title = await observeTitle(current, state.title);
       if (title !== state.title) {
@@ -136,16 +142,23 @@ export default function plugin(bb: BbPluginApi) {
     return title;
   }
 
-  async function processThread(threadId: string, through?: number, force = false, callSignal?: AbortSignal) {
+  /** `supplied` is the thread DTO of the event that started this pass; without one, the thread is read. */
+  async function processThread(threadId: string, through?: number, force = false, callSignal?: AbortSignal, supplied?: Thread) {
     const active = scoped(callSignal);
     const key = THREAD_PREFIX + threadId;
+    const seen = seenSequence.get(threadId);
+    if (!force && through !== undefined && seen !== undefined && through <= seen) return null;
     const value = await kv.get(key);
     const previous = value === undefined ? undefined : stateSchema.parse(value);
     const migrated = previous?.titlePolicy === 3;
-    if (!force && migrated && through !== undefined && through <= previous.sequence) return null;
-    const current = await threads.get({ threadId, signal: active });
+    if (!force && migrated && through !== undefined && through <= previous.sequence) {
+      seenSequence.set(threadId, Math.max(previous.sequence, seen ?? 0));
+      return null;
+    }
+    const current = supplied ?? await threads.get({ threadId, signal: active });
     if (current.originPluginId === pluginId) return null;
-    let sequence = previous?.sequence ?? 0;
+    // Events up to `seen` added no human message to the stored count.
+    let sequence = Math.max(previous?.sequence ?? 0, migrated ? seen ?? 0 : 0);
     let count = previous?.count ?? 0;
     for await (const row of requests(threadId, sequence, through, callSignal)) {
       count += humanMessages(row);
@@ -158,17 +171,26 @@ export default function plugin(bb: BbPluginApi) {
     // recorded before its receipt expires. An unchanged title costs no read,
     // and an unknown nonempty title stays protected.
     const title = await observeTitle(current, previous?.title);
-    if (!force && migrated && previous.sequence === sequence && previous.interval === interval && title === previous.title) return null;
-    const state = { ...counts, title, titlePolicy: 3 as const };
     active.throwIfAborted();
+    // Write only a real change. A streaming turn moves the sequence each
+    // second without a new human message; the cursor for that is in memory.
+    if (!force && migrated && previous.count === counts.count && previous.milestone === counts.milestone && previous.interval === interval && title === previous.title) {
+      seenSequence.set(threadId, sequence);
+      return null;
+    }
+    const state = { ...counts, title, titlePolicy: 3 as const };
     // Claim before checking fit so failed calls and reloads don't loop.
     await kv.set(key, state);
+    seenSequence.set(threadId, sequence);
     if (!force && (!regenerate || !migrated)) return null;
-    return checkTitle(threadId, state, force, callSignal);
+    return checkTitle(current, state, force, callSignal);
   }
 
-  function catchUp(threadId: string, through?: number, callSignal?: AbortSignal) {
-    return serialize(threadId, () => processThread(threadId, through, false, callSignal), callSignal).catch((error: unknown) => {
+  function catchUp(threadId: string, through?: number, callSignal?: AbortSignal, thread?: Thread) {
+    // A DTO that waits behind another task for the thread can be stale when
+    // its turn comes, so only a task that starts at once uses it.
+    const supplied = pending.has(threadId) ? undefined : thread;
+    return serialize(threadId, () => processThread(threadId, through, false, callSignal, supplied), callSignal).catch((error: unknown) => {
       if (!signal.aborted && !callSignal?.aborted) bb.log.warn(`Auto Title kept title for ${threadId} after error: ${String(error)}`);
     });
   }
@@ -183,7 +205,11 @@ export default function plugin(bb: BbPluginApi) {
   }
   bb.rpc.register(sourceContract, {
     "sources.list": async () => ({ selected: (await settings.get()).modelSource, choices: await listSources() }),
-    "sources.set": ({ source }) => selectSource(source),
+    "sources.set": ({ source }, ctx) => {
+      // Another plugin must not change which model reads the user's messages.
+      if (ctx.experimental_caller.kind !== "client") throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only a BB client can change the model source" });
+      return selectSource(source);
+    },
   });
 
   bb.cli.register(defineCli({
@@ -220,23 +246,59 @@ export default function plugin(bb: BbPluginApi) {
     },
   }));
   bb.events.on("experimental_thread.events", ({ thread, sequence }) => {
-    if (thread.deletedAt == null && thread.originPluginId !== pluginId) return catchUp(thread.id, sequence).then(() => {});
+    if (thread.deletedAt == null && thread.originPluginId !== pluginId) return catchUp(thread.id, sequence, undefined, thread).then(() => {});
   });
-  bb.events.on("thread.deleted", ({ thread }) => serialize(thread.id, () => kv.delete(THREAD_PREFIX + thread.id)));
+  bb.events.on("thread.deleted", ({ thread }) => serialize(thread.id, async () => {
+    seenSequence.delete(thread.id);
+    await kv.delete(THREAD_PREFIX + thread.id);
+  }));
+
+  /** Whether BB confirms that a thread no longer exists. A failed read is not a confirmation. */
+  async function gone(threadId: string, callSignal: AbortSignal) {
+    try {
+      return (await threads.get({ threadId, signal: callSignal })).deletedAt != null;
+    } catch (error) {
+      return z.object({ status: z.literal(404) }).safeParse(error).success;
+    }
+  }
   bb.background.service("reconcile", {
     async start(startupSignal) {
+      // Records that exist before the scan: a thread created during the scan is never pruned.
+      const stored = await kv.list(THREAD_PREFIX);
       // Snapshot IDs before processing: retitling can reorder the list.
+      const knownIds = new Set<string>();
       const ids = new Set<string>();
       const orphans = new Set<string>();
+      let complete = false;
       for (let offset = 0; !startupSignal.aborted; offset += PAGE_SIZE) {
         const page = await threads.list({ includeHidden: true, limit: PAGE_SIZE, offset, signal: startupSignal });
         for (const thread of page) {
           if (thread.deletedAt != null) continue;
-          if (thread.originPluginId !== pluginId) ids.add(thread.id);
+          knownIds.add(thread.id);
+          if (thread.originPluginId !== pluginId) {
+            // An archived or hidden thread gets no new human message; its record waits until it returns.
+            if (thread.archivedAt === null && thread.visibility !== "hidden") ids.add(thread.id);
+          }
           // A helper that outlived its title check, such as across a restart.
-          else if (thread.visibility === "hidden" && thread.title === helperTitle && !routes.isActiveHelper(thread.id)) orphans.add(thread.id);
+          else if (thread.visibility === "hidden" && thread.title === helperTitle && !routes.isActiveHelper(thread.id) &&
+            Date.now() - thread.createdAt >= HELPER_GRACE) orphans.add(thread.id);
         }
-        if (page.length < PAGE_SIZE) break;
+        if (page.length < PAGE_SIZE) { complete = true; break; }
+      }
+      // Remove the records of threads deleted while the plugin did not run.
+      // The list can skip a thread that moves between pages, so BB must
+      // confirm each deletion.
+      if (complete) {
+        let pruned = 0;
+        for (const key of stored) {
+          if (startupSignal.aborted) return;
+          const threadId = key.slice(THREAD_PREFIX.length);
+          if (knownIds.has(threadId) || pending.has(threadId) || !await gone(threadId, startupSignal)) continue;
+          seenSequence.delete(threadId);
+          await kv.delete(key);
+          pruned++;
+        }
+        if (pruned) bb.log.info(`Auto Title removed ${pruned} records of deleted threads`);
       }
       for (const threadId of orphans) {
         if (startupSignal.aborted) return;
