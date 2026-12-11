@@ -1,13 +1,16 @@
 import { z } from "zod";
 
 export const DEFAULT_INTERVAL = 10;
-export const intervalSchema = z.number().int().positive();
+export const MAX_INTERVAL = 100;
+/** The interval a user may set. */
+export const intervalSchema = z.number().int().min(1).max(MAX_INTERVAL);
 const nonnegative = z.number().int().nonnegative();
 export const stateSchema = z.object({
   sequence: nonnegative,
   count: nonnegative,
   milestone: nonnegative,
-  interval: intervalSchema,
+  // A record written before the 100 limit can hold a larger interval.
+  interval: z.number().int().positive(),
   titlePolicy: z.literal(3).optional(),
   title: z.object({
     lastMachineTitle: z.string().nullable(),

@@ -4,23 +4,38 @@ Keep the title that still fits. Auto Title rechecks a BB thread after every ten 
 
 ## Set up
 
-1. Install Auto Title and open **Settings → Plugins → Auto Title**. Set **Model source** and optionally change the interval.
+1. Install Auto Title and open **Settings → Plugins → Auto Title**. Choose a **Model source** under **Title model**, and optionally change the **Recheck interval** under **Title checks**.
 2. To let Auto Title recognize BB’s machine-written titles, choose it under **Settings → AI services → Thread titles**. Leave commit messages and voice on their existing services.
 
 ```sh
 bb settings ai-services set thread-title auto-title --plugin auto-title
 bb auto-title sources
 bb auto-title source <source-id>
+bb auto-title interval <count>
 bb auto-title retitle <thread-id>
 ```
 
-The last command explicitly replaces a title, even a protected one, and resumes automatic checks. Reloads catch up from the saved cursor; a gap spanning several milestones triggers at most one check.
+`bb auto-title interval` without a count prints the current interval. The `retitle` command explicitly replaces a title, even a protected one, and resumes automatic checks. Reloads catch up from the saved cursor; a gap spanning several milestones triggers at most one check.
+
+## Settings
+
+Auto Title has two sections on its settings page.
+
+| Section | Setting | What it does |
+| --- | --- | --- |
+| **Title model** | **Model source** | Chooses the model route. The refresh button reloads the live list and its readiness. |
+| **Title model** | **Advanced → Custom endpoint** | Endpoint URL, model, and API key of an OpenAI-compatible endpoint. The fields are open when the source is **Custom endpoint**, and behind **Advanced** for every other source. |
+| **Title checks** | **Recheck interval** | Human messages between title checks, from 1 to 100. The default is 10. |
+
+The API key is stored in a file on the BB server host that only the server user can read. The settings page shows whether a key is saved, and can replace or clear it, but never receives the key. A changed interval applies to new messages only.
+
+Settings from 0.4 and earlier, and a saved API key, move over on the first start after the upgrade. An earlier interval above 100 becomes 100.
 
 ## Model sources
 
 **Automatic** tries these routes in order. Unavailable routes, errors, and unusable verdicts fall through. Choose a specific source to use only that route.
 
-1. **Custom endpoint**: enter the full OpenAI-compatible chat completions URL, model name, and optional API key in plugin settings. HTTPS is required except on localhost. The secret key stays in BB’s server-side secret settings. Anthropic Messages is not supported as a custom wire format.
+1. **Custom endpoint**: enter the full OpenAI-compatible chat completions URL, model name, and optional API key under **Title model**. HTTPS is required except on localhost. The key stays on the BB server host. Anthropic Messages is not supported as a custom wire format.
 2. **BB Cloud**: uses your signed-in BB account with Cloud AI enabled and consumes its AI budget.
 3. **Installed AI plugins**: discovers compatible RPCs, skips Auto Title itself, and uses BB’s Automatic order for providers with a registered title service. Other compatible providers are sorted by plugin ID. The picker displays readiness reported by BB; RPC-only providers are listed when their methods are discoverable.
 4. **Thread provider**: uses a small model in a short hidden helper on the thread’s provider. The helper runs in BB’s Personal project, on the thread’s host or on a server-placed provider, so it never mounts the project checkout. It needs a listed small model. The helper has no parent notifications and is stopped and deleted afterward. Providers can bill this like any other session. Automatic only starts a helper when the provider offers automatic permissions and the host does not restrict them. Explicitly choosing Thread provider allows its normal permission mode; a provider can still expose tools.

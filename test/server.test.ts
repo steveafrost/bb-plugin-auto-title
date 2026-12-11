@@ -1,11 +1,16 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, experimental_scanPublicSdkOnly, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { humanMessages } from "../counting";
 import { parseDecision } from "../model";
-import { createRoutes } from "../routes";
+import { createRoutes, type ModelSettings } from "../routes";
+import { createSettingsStore, SETTINGS_KEY } from "../settings-store";
 import { createTitleContext, titleMessages } from "../title-context";
 
 vi.mock("../routes", async (importOriginal) => ({
@@ -33,8 +38,28 @@ const requests = (count: number, from = 1) => Array.from({ length: count }, (_, 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose(); });
 
+/** A host database as BB wrote it before 0.5: one JSON value for each setting. */
+function legacyDatabase(rows: Record<string, string>, pluginId = "auto-title") {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "auto-title-legacy-")), "bb.db");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE plugin_settings (plugin_id text NOT NULL, key text NOT NULL, value text NOT NULL, updated_at integer NOT NULL, PRIMARY KEY(plugin_id, key))");
+  const insert = db.prepare("INSERT INTO plugin_settings (plugin_id, key, value, updated_at) VALUES (?, ?, ?, 0)");
+  for (const [key, value] of Object.entries(rows)) insert.run(pluginId, key, value);
+  insert.run("another-plugin", "interval", "77");
+  db.close();
+  return file;
+}
+const noLegacyDatabase = () => path.join(mkdtempSync(path.join(tmpdir(), "auto-title-none-")), "bb.db");
+const secretFile = (bb: BbPluginApi) => path.join(path.dirname(bb.storage.database().name), "secrets", "customApiKey");
+/** The settings the model routes receive: the only reader of the API key. */
+const serverSettings = () => (vi.mocked(createRoutes).mock.calls.at(-1)![1] as () => Promise<ModelSettings & { interval: number }>)();
+const otherPlugin = { experimental_caller: { kind: "plugin" as const, pluginId: "other" } };
+
+type FixtureOptions = { legacyDbPath?: string; prepare?: (bb: BbPluginApi) => void };
 type ThreadsOverride = Partial<Pick<BbPluginApi["sdk"]["threads"], "list" | "stop" | "delete" | "get">>;
-async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle: string | null = null, threads: ThreadsOverride = {}) {
+async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle: string | null = null, threads: ThreadsOverride = {}, options: FixtureOptions = {}) {
+  const legacyDbPath = options.legacyDbPath ?? noLegacyDatabase();
+  const load = (bb: BbPluginApi) => plugin(bb, { legacyDbPath });
   const rows = [...initial];
   completion.mockResolvedValue(replacement);
   let current = { ...thread, title: initialTitle };
@@ -51,7 +76,8 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
     pluginId: "auto-title",
     sdk: { threads: { list: async () => [thread], events: { list: eventList }, get, update, ...threads } },
   });
-  plugin(host.bb);
+  options.prepare?.(host.bb);
+  load(host.bb);
   cleanup.push(() => host.harness.lifecycle.dispose());
   return {
     rows, update, eventList, get,
@@ -63,11 +89,13 @@ async function fixture(initial: ReturnType<typeof request>[] = [], initialTitle:
     },
     setOrigin(originPluginId: string) { current = { ...current, originPluginId }; },
     rename(title: string) { current = { ...current, title }; },
+    rpc: (method: string, input: unknown = null, caller?: typeof otherPlugin) => host.harness.behavior.callRpc(method, input, caller),
+    cli: (...argv: string[]) => host.harness.behavior.runCli(argv),
     retitle: (signal?: AbortSignal) => host.harness.behavior.runCli(["retitle", thread.id], signal ? { signal } : undefined),
     startReconcile: () => host.harness.behavior.runService("reconcile"),
     get bb() { return host.bb; },
     get harness() { return host.harness; },
-    async reload() { host = await host.harness.lifecycle.reload(plugin); },
+    async reload() { host = await host.harness.lifecycle.reload(load); },
     // BB sends the current thread DTO with each event.
     emit: (sequence: number) => host.harness.behavior.emitThreadEvent("experimental_thread.events", { thread: current, sequence }),
     reconcile: () => host.harness.behavior.runService("reconcile").done,
@@ -86,13 +114,30 @@ describe("Auto Title", () => {
     expect(await f.bb.storage.kv.get(key)).toBeUndefined();
   });
 
-  it("keeps 0.3 settings and title records while defaulting the new source to Automatic", async () => {
-    const f = await fixture(requests(9), "Known title");
-    await f.harness.behavior.setSettings({ interval: 12 });
+  it("keeps 0.3 settings, the saved API key and title records while defaulting the new source to Automatic", async () => {
+    const legacyDbPath = legacyDatabase({ interval: "12", customUrl: '"https://llm.example.com/v1/chat/completions"', customModel: '"small-model"' });
+    const f = await fixture(requests(9), "Known title", {}, {
+      legacyDbPath,
+      // The file the host wrote for the secret setting.
+      prepare(bb) {
+        mkdirSync(path.dirname(secretFile(bb)), { recursive: true });
+        writeFileSync(secretFile(bb), "legacy-key", { mode: 0o600 });
+      },
+    });
     const record = { sequence: 9, count: 9, interval: 12, milestone: 0, titlePolicy: 3, title: { lastMachineTitle: "Known title", protected: false } };
     await f.bb.storage.kv.set(key, record);
+    const migrated = { modelSource: "automatic", customUrl: "https://llm.example.com/v1/chat/completions", customModel: "small-model", interval: 12 };
+    expect(await f.rpc("settings.get")).toEqual({ ...migrated, customApiKeySet: true, choices: [] });
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toEqual(migrated);
+    expect(await serverSettings()).toEqual({ ...migrated, customApiKey: "legacy-key" });
+    // The key stays in the same file, and the host database is only read.
+    expect(readFileSync(secretFile(f.bb), "utf8")).toBe("legacy-key");
+    const legacy = new DatabaseSync(legacyDbPath, { readOnly: true });
+    expect(legacy.prepare("SELECT count(*) AS n FROM plugin_settings").get()).toEqual({ n: 4 });
+    legacy.close();
     await f.reload();
-    expect((await f.harness.behavior.callRpc("sources.list", null))).toMatchObject({ selected: "automatic" });
+    expect(await f.rpc("sources.list")).toMatchObject({ selected: "automatic" });
+    expect(await f.rpc("settings.get")).toMatchObject({ interval: 12, customApiKeySet: true });
     await f.reconcile();
     expect(await f.bb.storage.kv.get(key)).toEqual(record);
     expect(f.update).not.toHaveBeenCalled();
@@ -153,7 +198,7 @@ describe("Auto Title", () => {
   it("rebases when the interval changes, without retitling an existing thread", async () => {
     const f = await fixture(requests(9));
     await f.reconcile();
-    await f.harness.behavior.setSettings({ interval: 5 });
+    expect((await f.cli("interval", "5")).exitCode).toBe(0);
     await f.emit(9);
     expect(f.update).not.toHaveBeenCalled();
     f.rows.push(request(11));
@@ -264,9 +309,15 @@ describe("Auto Title", () => {
     const routes = vi.mocked(createRoutes).mock.results.at(-1)!.value as ReturnType<typeof createRoutes>;
     const choices = vi.spyOn(routes, "choices").mockResolvedValue([{ id: "cloud", name: "BB Cloud", status: { ready: true } }]);
     cleanup.push(async () => choices.mockRestore());
-    await expect(f.harness.behavior.callRpc("sources.set", { source: "cloud" }, { experimental_caller: { kind: "plugin", pluginId: "other" } }))
+    await expect(f.rpc("sources.set", { source: "cloud" }, otherPlugin))
       .rejects.toMatchObject({ code: "forbidden", message: "Only a BB client can change the model source" });
-    expect(await f.harness.behavior.callRpc("sources.list", null, { experimental_caller: { kind: "plugin", pluginId: "other" } })).toMatchObject({ selected: "automatic" });
+    await expect(f.rpc("settings.get", null, otherPlugin))
+      .rejects.toMatchObject({ code: "forbidden", message: "Only a BB client can read Auto Title settings" });
+    await expect(f.rpc("settings.update", { modelSource: "cloud", customApiKey: "sk-from-plugin" }, otherPlugin))
+      .rejects.toMatchObject({ code: "forbidden", message: "Only a BB client can change Auto Title settings" });
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toBeUndefined();
+    expect((await serverSettings()).customApiKey).toBeUndefined();
+    expect(await f.rpc("sources.list", null, otherPlugin)).toMatchObject({ selected: "automatic" });
     expect(await f.harness.behavior.callRpc("sources.set", { source: "cloud" })).toEqual({ selected: "cloud" });
     expect((await f.harness.behavior.runCli(["source", "cloud"])).exitCode).toBe(0);
   });
@@ -288,7 +339,7 @@ describe("Auto Title", () => {
     for (const id of ["archived", "hidden", "deleted", "gone", "soft-deleted", "skipped-by-list", "unreadable"]) await kv.set(`thread:${id}`, record);
     await kv.set("service-titles:v1", []);
     await f.reconcile();
-    expect((await kv.list()).sort()).toEqual(["service-titles:v1", "thread:archived", "thread:hidden", "thread:skipped-by-list", "thread:test-thread", "thread:unreadable"]);
+    expect((await kv.list()).sort()).toEqual(["service-titles:v1", "settings:v1", "thread:archived", "thread:hidden", "thread:skipped-by-list", "thread:test-thread", "thread:unreadable"]);
     // Only the open thread was caught up; the archived and hidden records are untouched.
     expect(f.eventList.mock.calls.map(([args]) => args.threadId)).toEqual([thread.id]);
     expect(await kv.get("thread:archived")).toEqual(record);
@@ -505,8 +556,177 @@ describe("Auto Title", () => {
   });
 
   it("only imports public SDK modules", async () => {
-    const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^vitest$/, /^react$/] });
+    const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^vitest$/, /^react$/, /^@testing-library\/react$/] });
     expect(result.violations).toEqual([]);
     expect(result.privateDependencies).toEqual([]);
+  });
+});
+
+describe("Auto Title settings", () => {
+  const SECRET = "sk-test-secret-value";
+  const cloud = { id: "cloud", name: "BB Cloud", status: { ready: true } };
+  function sources(list: Array<{ id: string; name: string; status: { ready: boolean; message?: string } }>) {
+    const routes = vi.mocked(createRoutes).mock.results.at(-1)!.value as ReturnType<typeof createRoutes>;
+    const choices = vi.spyOn(routes, "choices").mockResolvedValue(list);
+    cleanup.push(async () => choices.mockRestore());
+    return choices;
+  }
+
+  it("registers no host settings form, so BB shows only the plugin sections", async () => {
+    const define = vi.fn();
+    const f = await fixture([], null, {}, { prepare: (bb) => { bb.settings.define = define; } });
+    expect(define).not.toHaveBeenCalled();
+    expect(await f.rpc("settings.get")).toEqual({ modelSource: "automatic", customUrl: "", customModel: "", customApiKeySet: false, interval: 10, choices: [] });
+  });
+
+  it("migrates every earlier setting once, and reads the host database only on the first start", async () => {
+    const legacyDbPath = legacyDatabase({ modelSource: '"plugin:local-ai"', customUrl: '"http://localhost:11434/v1/chat/completions"', customModel: '"tiny"', interval: "25" });
+    const f = await fixture([], null, {}, { legacyDbPath });
+    const set = vi.spyOn(f.bb.storage.kv, "set");
+    // Concurrent first reads share one migration.
+    const results = await Promise.all([f.rpc("settings.get"), f.rpc("sources.list"), serverSettings(), f.cli("interval")]);
+    expect(set.mock.calls.filter(([name]) => name === SETTINGS_KEY)).toHaveLength(1);
+    expect(results[0]).toMatchObject({ modelSource: "plugin:local-ai", customUrl: "http://localhost:11434/v1/chat/completions", customModel: "tiny", interval: 25, customApiKeySet: false });
+    expect(results[1]).toMatchObject({ selected: "plugin:local-ai" });
+    expect(results[3]).toMatchObject({ exitCode: 0, stdout: "Interval: 25 human messages\n" });
+    // A later change in the host table is never read again.
+    const legacy = new DatabaseSync(legacyDbPath);
+    legacy.exec("UPDATE plugin_settings SET value = '99' WHERE plugin_id = 'auto-title' AND key = 'interval'");
+    legacy.close();
+    await f.reload();
+    expect(await f.rpc("settings.get")).toMatchObject({ interval: 25 });
+  });
+
+  it("falls back to the default for each invalid earlier value and keeps the valid ones", async () => {
+    const f = await fixture([], null, {}, {
+      legacyDbPath: legacyDatabase({ modelSource: '"not a source"', customUrl: '"ftp://files.example.com"', customModel: "{not json", interval: "0", unknown: '"ignored"' }),
+    });
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toBeUndefined();
+    expect(await f.rpc("settings.get")).toMatchObject({ modelSource: "automatic", customUrl: "", customModel: "", interval: 10 });
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toEqual({ modelSource: "automatic", customUrl: "", customModel: "", interval: 10 });
+
+    const mixed = await fixture([], null, {}, { legacyDbPath: legacyDatabase({ modelSource: '"cloud"', customModel: "42", interval: "500" }) });
+    // An interval above the new limit keeps the largest value the limit allows.
+    expect(await mixed.rpc("settings.get")).toMatchObject({ modelSource: "cloud", customModel: "", interval: 100 });
+  });
+
+  it("starts with the defaults when the host database is missing, empty or unreadable", async () => {
+    const missing = await fixture();
+    expect(await missing.rpc("settings.get")).toMatchObject({ modelSource: "automatic", interval: 10, customApiKeySet: false });
+    expect(await missing.bb.storage.kv.get(SETTINGS_KEY)).toEqual({ modelSource: "automatic", customUrl: "", customModel: "", interval: 10 });
+
+    const empty = await fixture([], null, {}, { legacyDbPath: legacyDatabase({}) });
+    expect(await empty.rpc("settings.get")).toMatchObject({ modelSource: "automatic", interval: 10 });
+
+    const broken = noLegacyDatabase();
+    writeFileSync(broken, "this is not a database");
+    const unreadable = await fixture([], null, {}, { legacyDbPath: broken });
+    expect(await unreadable.rpc("settings.get")).toMatchObject({ modelSource: "automatic", interval: 10 });
+    // Nothing is saved, so the next start can try again.
+    expect(await unreadable.bb.storage.kv.get(SETTINGS_KEY)).toBeUndefined();
+    expect(JSON.stringify(unreadable.harness.logEntries)).toContain("could not read its earlier settings");
+  });
+
+  it("writes the API key to a private server file, replaces and clears it, and never returns it", async () => {
+    const f = await fixture();
+    sources([{ id: "custom", name: "Custom endpoint", status: { ready: true } }]);
+    const file = secretFile(f.bb);
+    const outputs: unknown[] = [];
+    const call = async (method: string, input: unknown = null) => { const output = await f.rpc(method, input); outputs.push(output); return output; };
+
+    expect(await call("settings.update", { customUrl: " https://llm.example.com/v1/chat/completions ", customModel: " small-model ", customApiKey: SECRET }))
+      .toEqual({ modelSource: "automatic", customUrl: "https://llm.example.com/v1/chat/completions", customModel: "small-model", customApiKeySet: true, interval: 10,
+        choices: [{ id: "custom", name: "Custom endpoint", status: { ready: true } }] });
+    expect(readFileSync(file, "utf8")).toBe(SECRET);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(path.dirname(file)).mode & 0o077).toBe(0);
+    expect(readdirSync(path.dirname(file))).toEqual(["customApiKey"]);
+    expect((await serverSettings()).customApiKey).toBe(SECRET);
+
+    // An update without the key leaves it as it is.
+    expect(await call("settings.update", { customModel: "other-model" })).toMatchObject({ customModel: "other-model", customApiKeySet: true });
+    expect(readFileSync(file, "utf8")).toBe(SECRET);
+
+    await call("settings.update", { customApiKey: `${SECRET}-2` });
+    expect(readFileSync(file, "utf8")).toBe(`${SECRET}-2`);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    // A file changed on disk is read fresh: no value is held in memory.
+    writeFileSync(file, "rotated-outside");
+    expect((await serverSettings()).customApiKey).toBe("rotated-outside");
+
+    expect(await call("settings.update", { customApiKey: null })).toMatchObject({ customApiKeySet: false });
+    expect(readdirSync(path.dirname(file))).toEqual([]);
+    expect((await serverSettings()).customApiKey).toBeUndefined();
+    await call("settings.update", { customApiKey: SECRET });
+    expect(await call("settings.update", { customApiKey: "" })).toMatchObject({ customApiKeySet: false });
+    expect(readdirSync(path.dirname(file))).toEqual([]);
+    // Clearing a key that is not there is not an error.
+    expect(await call("settings.update", { customApiKey: null })).toMatchObject({ customApiKeySet: false });
+
+    await call("settings.update", { customApiKey: SECRET });
+    outputs.push(await call("settings.get"), await call("sources.list"), await f.cli("sources"), await f.cli("interval"));
+    const kv = await Promise.all((await f.bb.storage.kv.list()).map(async (name) => [name, await f.bb.storage.kv.get(name)]));
+    const tables = f.bb.storage.database().prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+    for (const visible of [outputs, kv, tables, f.harness.logEntries]) {
+      expect(JSON.stringify(visible)).not.toContain(SECRET);
+      expect(JSON.stringify(visible)).not.toContain("customApiKey\"");
+    }
+  });
+
+  it("validates a settings update before it writes any part of it", async () => {
+    const f = await fixture();
+    sources([cloud]);
+    const before = await f.rpc("settings.get");
+    for (const [input, message] of [
+      [{ modelSource: "plugin:missing", interval: 20 }, "Unknown model source; refresh the list of sources"],
+      [{ customUrl: "http://llm.example.com/v1", customApiKey: SECRET }, "Enter an HTTPS chat completions URL"],
+      [{ customUrl: "https://user:pass@llm.example.com/v1", customModel: "m" }, "Enter an HTTPS chat completions URL"],
+    ] as const) {
+      await expect(f.rpc("settings.update", input)).rejects.toThrow(message);
+    }
+    for (const interval of [0, 101, 1.5, -3, "10"]) await expect(f.rpc("settings.update", { interval, customModel: "m" })).rejects.toThrow();
+    await expect(f.rpc("settings.update", { modelSource: "anything goes" })).rejects.toThrow();
+    expect(await f.rpc("settings.get")).toEqual(before);
+    expect((await serverSettings()).customApiKey).toBeUndefined();
+
+    expect(await f.rpc("settings.update", { modelSource: "cloud", interval: 100, customUrl: "" })).toMatchObject({ modelSource: "cloud", interval: 100, customUrl: "", choices: [cloud] });
+    expect(await f.rpc("sources.list")).toEqual({ selected: "cloud", choices: [cloud] });
+  });
+
+  it("keeps both fields when two updates run at the same time", async () => {
+    const f = await fixture();
+    await Promise.all([f.rpc("settings.update", { interval: 7 }), f.rpc("settings.update", { customModel: "small-model" }), f.cli("source", "automatic").catch(() => {})]);
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toEqual({ modelSource: "automatic", customUrl: "", customModel: "small-model", interval: 7 });
+  });
+
+  it("shows and sets the interval from the CLI, and refuses a value outside 1 to 100", async () => {
+    const f = await fixture();
+    expect(await f.cli("interval")).toMatchObject({ exitCode: 0, stdout: "Interval: 10 human messages\n" });
+    expect(await f.cli("interval", "3")).toMatchObject({ exitCode: 0, stdout: "Interval: 3 human messages\n" });
+    expect(await f.cli("interval", "100")).toMatchObject({ exitCode: 0, stdout: "Interval: 100 human messages\n" });
+    for (const value of ["0", "101", "1.5", "-2", "ten", "1e1", ""]) {
+      const result = await f.cli("interval", value);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("Enter a whole number from 1 to 100");
+    }
+    expect(await f.cli("interval")).toMatchObject({ stdout: "Interval: 100 human messages\n" });
+    expect(await f.rpc("settings.get")).toMatchObject({ interval: 100 });
+    // The other commands answer as before.
+    sources([cloud]);
+    expect(await f.cli("sources")).toMatchObject({ exitCode: 0, stdout: "  cloud — BB Cloud\n" });
+    expect(await f.cli("source", "cloud")).toMatchObject({ exitCode: 0, stdout: "Model source: cloud\n" });
+    expect(await f.cli("sources")).toMatchObject({ stdout: "* cloud — BB Cloud\n" });
+  });
+
+  it("works without a key file when the plugin database is not a file", async () => {
+    const host = createFakePluginHost({ pluginId: "auto-title" });
+    cleanup.push(() => host.harness.lifecycle.dispose());
+    const bb = { pluginId: "auto-title", log: host.bb.log, storage: { kv: host.bb.storage.kv, database: () => ({ name: ":memory:" }) } } as unknown as BbPluginApi;
+    const store = createSettingsStore(bb);
+    expect(await store.get()).toEqual({ modelSource: "automatic", customUrl: "", customModel: "", interval: 10 });
+    expect(await store.hasCustomApiKey()).toBe(false);
+    await store.update({ interval: 4, customApiKey: null });
+    expect(await store.getPublic()).toEqual({ modelSource: "automatic", customUrl: "", customModel: "", interval: 4, customApiKeySet: false });
+    await expect(store.update({ customApiKey: SECRET })).rejects.toThrow("data directory is not available");
   });
 });

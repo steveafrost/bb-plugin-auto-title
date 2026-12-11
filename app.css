@@ -1,0 +1,193 @@
+/* Auto Title settings. Every colour comes from a BB theme variable, so the
+   sections follow light, dark and custom themes. */
+.at-card {
+  --at-text: var(--foreground);
+  --at-muted: var(--muted-foreground);
+  --at-faint: var(--subtle-foreground, var(--muted-foreground));
+  --at-line: var(--border);
+  --at-fill: var(--muted);
+  --at-accent: var(--primary);
+  --at-fail: var(--destructive-text, var(--destructive));
+  --at-warn: color-mix(in oklab, var(--warning) 72%, var(--foreground));
+  --at-ok: color-mix(in oklab, var(--success) 68%, var(--foreground));
+  --at-radius-sm: var(--radius-md, 0.375rem);
+  container: at-settings / inline-size;
+  box-sizing: border-box;
+  padding: 14px 16px;
+  border: 1px solid var(--at-line);
+  border-radius: var(--radius-lg, 0.5rem);
+  background: var(--card);
+  color: var(--at-text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.at-card *,
+.at-card *::before,
+.at-card *::after { box-sizing: border-box; }
+
+/* Rows with a hairline between them, like BB's own settings lists. */
+.at-divided > .at-row { padding: 12px 0; }
+.at-divided > .at-row:first-child { padding-top: 0; }
+.at-divided > .at-row:last-child { padding-bottom: 0; }
+.at-divided > .at-row + .at-row { border-top: 1px solid var(--at-line); }
+.at-divided > .at-row--flush { padding: 4px 0; }
+.at-divided > .at-row--flush:last-child { margin-bottom: -6px; }
+
+.at-field { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.at-field--compact { align-items: center; }
+.at-field__text { flex: 1 1 0; min-width: 0; }
+.at-field__head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.at-field__control { flex: 0 1 300px; min-width: 0; }
+.at-field--compact .at-field__control,
+.at-field__control.at-inline { flex: 0 0 auto; }
+.at-inline { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.at-inline > .at-input { flex: 1 1 auto; }
+
+.at-label { color: var(--at-text); font-weight: 400; }
+.at-desc { margin: 2px 0 0; color: color-mix(in oklab, var(--at-faint) 82%, transparent); font-size: 12px; line-height: 1.4; }
+.at-note { margin: 4px 0 0; font-size: 12px; line-height: 1.4; }
+.at-note:empty { display: none; }
+.at-note--error { color: var(--at-fail); }
+.at-note--ok { color: var(--at-ok); }
+.at-inline > .at-note,
+.at-actions > .at-note { margin: 0; }
+
+.at-status { display: flex; align-items: baseline; gap: 7px; margin: 10px 0 0; font-size: 12px; line-height: 1.4; }
+.at-status__dot { flex: none; width: 6px; height: 6px; border-radius: 999px; background: currentColor; transform: translateY(-1px); }
+.at-status--muted { color: var(--at-faint); }
+.at-status--warn { color: var(--at-warn); }
+.at-status--error { color: var(--at-fail); }
+
+.at-input,
+.at-select > select {
+  width: 100%;
+  height: 30px;
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--at-line);
+  border-radius: var(--at-radius-sm);
+  background: var(--background);
+  color: var(--at-text);
+  font: inherit;
+  line-height: 1.2;
+}
+.at-input::placeholder { color: color-mix(in oklab, var(--at-faint) 70%, transparent); }
+.at-input[aria-invalid="true"] { border-color: var(--at-fail); }
+.at-input:disabled,
+.at-select > select:disabled { opacity: 0.6; }
+.at-input--number { flex: none; width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
+.at-inline > .at-input--number { flex: none; }
+.at-suffix { color: var(--at-faint); font-size: 12px; }
+
+.at-select { position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
+.at-select > select { width: 210px; max-width: 100%; padding-right: 28px; appearance: none; cursor: pointer; text-overflow: ellipsis; }
+.at-select > select:disabled { cursor: default; }
+.at-select::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 11px;
+  width: 6px;
+  height: 6px;
+  border: solid var(--at-muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+
+.at-icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.at-icon-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--at-radius-sm);
+  background: transparent;
+  color: var(--at-muted);
+  cursor: pointer;
+}
+.at-icon-btn:hover:not(:disabled) { background: var(--at-fill); color: var(--at-text); }
+.at-icon-btn:disabled { cursor: default; opacity: 0.6; }
+.at-icon-btn[data-busy] { opacity: 1; }
+.at-icon-btn[data-busy] .at-icon { animation: at-spin 0.8s linear infinite; }
+@keyframes at-spin { to { transform: rotate(360deg); } }
+
+.at-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--at-line);
+  border-radius: var(--at-radius-sm);
+  background: transparent;
+  color: var(--at-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.at-btn:hover:not(:disabled) { background: var(--at-fill); }
+.at-btn:disabled { cursor: default; opacity: 0.5; }
+.at-btn--primary { border-color: transparent; background: var(--at-accent); color: var(--primary-foreground); }
+.at-btn--primary:hover:not(:disabled) { background: color-mix(in oklab, var(--at-accent) 88%, var(--foreground)); }
+.at-btn--ghost { border-color: transparent; color: var(--at-muted); }
+.at-btn--ghost:hover:not(:disabled) { color: var(--at-text); }
+
+.at-badge {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--at-line);
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--at-fill) 40%, transparent);
+  color: var(--at-faint);
+  font-size: 11px;
+  line-height: 1;
+}
+.at-badge--ok { border-color: color-mix(in oklab, var(--success) 35%, transparent); background: color-mix(in oklab, var(--success) 12%, transparent); color: var(--at-ok); }
+
+.at-editor { display: flex; flex-direction: column; gap: 14px; margin: 0; }
+.at-editor__note { margin: 0; }
+.at-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-height: 28px; }
+.at-actions > .at-note { margin-right: 6px; }
+
+.at-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% + 12px);
+  min-height: 32px;
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--at-radius-sm);
+  background: transparent;
+  color: var(--at-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.at-disclosure:hover { background: color-mix(in oklab, var(--at-fill) 60%, transparent); }
+.at-disclosure__meta { color: var(--at-faint); font-size: 12px; }
+.at-chevron { flex: none; width: 14px; height: 14px; color: var(--at-muted); }
+.at-disclosure__body:not([hidden]) { padding: 10px 0 12px; }
+
+.at-card :is(input, select, button):focus-visible { outline: 2px solid var(--at-accent); outline-offset: 1px; }
+
+/* Narrow panes: the control moves under its label. */
+@container at-settings (max-width: 560px) {
+  .at-field { flex-direction: column; align-items: stretch; gap: 8px; }
+  .at-field__control,
+  .at-field--compact .at-field__control,
+  .at-field__control.at-inline { flex: 0 0 auto; width: 100%; }
+  .at-select { flex: 1 1 auto; }
+  .at-select > select { width: 100%; min-width: 0; }
+  .at-actions { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .at-icon-btn[data-busy] .at-icon { animation: none; opacity: 0.5; }
+}

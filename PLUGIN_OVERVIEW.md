@@ -4,10 +4,12 @@ Auto Title rechecks each thread after ten human messages. If the title still fit
 
 ## Getting started
 
-1. Open **Settings → Plugins → Auto Title** and pick a model source. The default is **Automatic**; you can also change the ten-message interval.
+1. Open **Settings → Plugins → Auto Title** and pick a model source under **Title model**. The default is **Automatic**. Under **Title checks**, you can change the ten-message interval to any value from 1 to 100.
 2. Under **Settings → AI services**, choose **Auto Title** for thread titles. This lets the plugin recognize first titles and new titles written by BB’s **Regenerate title** action.
 
 Automatic tries your custom OpenAI-compatible endpoint, BB Cloud, installed plugins that publish compatible completion RPCs, and then a small model on the thread’s own provider. You can pick one source instead. Model calls use that source’s billing or quota.
+
+To use your own endpoint, choose **Custom endpoint** as the source, or open **Advanced** under **Title model**. Enter the endpoint URL, the model, and an optional API key. The key stays on the BB server host and is never shown again.
 
 ## What gets renamed
 

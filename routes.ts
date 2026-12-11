@@ -1,4 +1,5 @@
 import { experimental_PluginRpcCallError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { endpoint } from "./endpoint";
 import { z } from "zod";
 import { parseDecision, SYSTEM } from "./model";
 
@@ -22,14 +23,7 @@ export const helperTitle = "Auto Title helper";
 export type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 export type ModelSettings = { modelSource: string; customUrl: string; customModel: string; customApiKey?: string };
 
-export function endpoint(value: string): URL {
-  try {
-    const url = new URL(value.trim());
-    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.username || url.password || url.hash || url.search || (url.protocol !== "https:" && !(local && url.protocol === "http:"))) throw new Error();
-    return url;
-  } catch { throw new Error("Enter an HTTPS chat completions URL (HTTP is allowed only on localhost) without credentials, query, or fragment"); }
-}
+export { endpoint };
 
 export async function customCompletion(config: ModelSettings, prompt: string, signal: AbortSignal, fetcher = fetch) {
   const url = endpoint(config.customUrl);

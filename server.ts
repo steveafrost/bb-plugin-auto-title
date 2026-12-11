@@ -1,7 +1,9 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { checkpoint, DEFAULT_INTERVAL, humanMessages, intervalSchema, stateSchema, type State } from "./counting";
-import { bounded, createRoutes, endpoint, helperTitle, type Thread } from "./routes";
-import { sourceContract, sourceId } from "./contracts";
+import { checkpoint, humanMessages, intervalSchema, MAX_INTERVAL, stateSchema, type State } from "./counting";
+import { bounded, createRoutes, helperTitle, type Thread } from "./routes";
+import { sourceContract, type SettingsSnapshot } from "./contracts";
+import { ENDPOINT_ERROR, endpoint } from "./endpoint";
+import { createSettingsStore, type SettingsStoreOptions } from "./settings-store";
 import { z } from "zod";
 import { createTitleService } from "./title-service";
 import { createTitleContext, titleMessages } from "./title-context";
@@ -11,21 +13,12 @@ const THREAD_PREFIX = "thread:";
 const REAP_TIMEOUT = 2_000;
 // A helper younger than this may belong to a title check that is still starting.
 const HELPER_GRACE = 60_000;
+const INTERVAL_ERROR = `Enter a whole number from 1 to ${MAX_INTERVAL}`;
 
-export default function plugin(bb: BbPluginApi) {
+export default function plugin(bb: BbPluginApi, options: SettingsStoreOptions = {}) {
   const pluginId = bb.pluginId;
-  const settings = bb.settings.define({
-    modelSource: { type: "string", label: "Model source ID", description: "Use the live picker below or run bb auto-title sources.", default: "automatic", experimental_schema: sourceId },
-    customUrl: { type: "string", label: "Custom chat completions URL", default: "", experimental_schema: z.string().refine((value) => { try { return !value || !!endpoint(value); } catch { return false; } }, "Use HTTPS, or HTTP on localhost, without credentials, a query, or a fragment") },
-    customModel: { type: "string", label: "Custom model", default: "" },
-    customApiKey: { type: "string", label: "Custom API key", secret: true },
-    interval: {
-      type: "number",
-      label: "Human messages per title check",
-      default: DEFAULT_INTERVAL,
-      experimental_schema: intervalSchema,
-    },
-  });
+  // Settings live in plugin storage, not in bb.settings, so BB shows no host form above the plugin sections.
+  const settings = createSettingsStore(bb, options);
   const controller = new AbortController();
   const { signal } = controller;
   const pending = new Map<string, Promise<unknown>>();
@@ -165,7 +158,7 @@ export default function plugin(bb: BbPluginApi) {
       sequence = row.seq;
     }
     sequence = Math.max(sequence, through ?? 0);
-    const { interval } = await settings.get();
+    const { interval } = await settings.values();
     const { state: counts, regenerate } = checkpoint(previous, sequence, count, interval);
     // Attribute the title on every pass, so a title the service wrote is
     // recorded before its receipt expires. An unchanged title costs no read,
@@ -200,15 +193,42 @@ export default function plugin(bb: BbPluginApi) {
   }
   async function selectSource(source: string, callSignal?: AbortSignal) {
     if (!(await listSources(callSignal)).some(({ id }) => id === source)) throw new PluginCliError("Unknown model source; refresh the list of sources");
-    await settings.experimental_set({ modelSource: source });
+    await settings.update({ modelSource: source });
     return { selected: source };
   }
+  async function snapshot(): Promise<SettingsSnapshot> {
+    // The key itself stays on the server: only `customApiKeySet` is returned.
+    const [current, choices] = await Promise.all([settings.getPublic(), listSources()]);
+    return { ...current, choices };
+  }
+  const clientOnly = (ctx: { experimental_caller: { kind: string } }, message: string) => {
+    if (ctx.experimental_caller.kind !== "client") throw new experimental_PluginRpcRefusal({ code: "forbidden", message });
+  };
+  const invalid = (message: string) => new experimental_PluginRpcRefusal({ code: "invalid", message });
   bb.rpc.register(sourceContract, {
-    "sources.list": async () => ({ selected: (await settings.get()).modelSource, choices: await listSources() }),
+    "sources.list": async () => ({ selected: (await settings.values()).modelSource, choices: await listSources() }),
     "sources.set": ({ source }, ctx) => {
       // Another plugin must not change which model reads the user's messages.
-      if (ctx.experimental_caller.kind !== "client") throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only a BB client can change the model source" });
+      clientOnly(ctx, "Only a BB client can change the model source");
       return selectSource(source);
+    },
+    "settings.get": (_input, ctx) => {
+      clientOnly(ctx, "Only a BB client can read Auto Title settings");
+      return snapshot();
+    },
+    "settings.update": async (input, ctx) => {
+      // Another plugin must not point title checks at its own endpoint.
+      clientOnly(ctx, "Only a BB client can change Auto Title settings");
+      if (input.modelSource !== undefined && !(await listSources()).some(({ id }) => id === input.modelSource)) {
+        throw invalid("Unknown model source; refresh the list of sources");
+      }
+      const customUrl = input.customUrl?.trim();
+      if (customUrl) {
+        try { endpoint(customUrl); } catch { throw invalid(ENDPOINT_ERROR); }
+      }
+      if (input.interval !== undefined && !intervalSchema.safeParse(input.interval).success) throw invalid(INTERVAL_ERROR);
+      await settings.update({ ...input, ...(customUrl === undefined ? {} : { customUrl }) });
+      return snapshot();
     },
   });
 
@@ -219,7 +239,7 @@ export default function plugin(bb: BbPluginApi) {
       sources: cliCommand({
         summary: "List available model sources and readiness",
         async run(_input, ctx) {
-          const { modelSource } = await settings.get();
+          const { modelSource } = await settings.values();
           const choices = await listSources(ctx.signal);
           return { exitCode: 0, stdout: choices.map(({ id, name, status }) => `${id === modelSource ? "*" : " "} ${id} — ${name}${status.ready ? "" : " (not ready)"}${"message" in status && status.message ? `: ${status.message}` : ""}`).join("\n") + "\n" };
         },
@@ -231,6 +251,19 @@ export default function plugin(bb: BbPluginApi) {
           const modelSource = input.positionals.source;
           await selectSource(modelSource, ctx.signal);
           return { exitCode: 0, stdout: `Model source: ${modelSource}\n` };
+        },
+      }),
+      interval: cliCommand({
+        summary: "Show or set how many human messages pass between title checks",
+        positionals: [{ name: "count", description: `Whole number from 1 to ${MAX_INTERVAL}; omit to show the current interval`, required: false }],
+        async run(input) {
+          const raw = input.positionals.count;
+          if (raw !== undefined) {
+            const count = intervalSchema.safeParse(/^\d+$/.test(raw.trim()) ? Number(raw) : NaN);
+            if (!count.success) throw new PluginCliError(INTERVAL_ERROR);
+            await settings.update({ interval: count.data });
+          }
+          return { exitCode: 0, stdout: `Interval: ${(await settings.values()).interval} human messages\n` };
         },
       }),
       retitle: cliCommand({
