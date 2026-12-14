@@ -90,13 +90,10 @@ function useMounted() {
   return mounted;
 }
 
-function sourceDescription(choice: SettingsSnapshot["choices"][number] | undefined, id: string | undefined) {
-  if (id === undefined) return "Loading the available model sources.";
-  if (id === "automatic") return "Tries your endpoint, BB Cloud, AI plugins, then the thread provider.";
-  if (id === "custom") return "Uses your OpenAI-compatible endpoint for every title check.";
-  if (id === "cloud") return "Uses BB Cloud for every title check.";
-  if (id === "provider") return "Uses the provider and model of each thread.";
-  return choice ? `Uses the ${choice.name} plugin for every title check.` : "This source is no longer available. Choose another one.";
+function sourceDescription(source: string) {
+  if (source === "automatic") return "Tries your custom endpoint first, then BB Cloud, AI plugins and the thread provider.";
+  if (source === "provider") return "Runs a small model in a hidden helper thread. Provider fees may apply.";
+  return "Uses only this source, with no automatic fallback.";
 }
 
 function validUrl(value: string) {
@@ -172,21 +169,21 @@ function EndpointEditor({ snapshot, update, note }: { snapshot: SettingsSnapshot
     void run("save", { customUrl: url.trim(), customModel: model.trim(), ...(apiKey ? { customApiKey: apiKey } : {}) }, "Could not save the custom endpoint. Check the values and try again.");
   };
 
-  return <form className="at-editor" aria-label="Custom endpoint" noValidate onSubmit={(event) => { event.preventDefault(); save(); }}>
+  return <form className="at-editor" aria-busy={!!busy} aria-label="Custom endpoint" noValidate onSubmit={(event) => { event.preventDefault(); save(); }}>
     {note && <p className="at-desc at-editor__note">{note}</p>}
-    <Field id={`${id}-url`} label="Endpoint URL" description="OpenAI-compatible chat completions URL. HTTPS required except localhost." error={urlOk ? undefined : URL_ERROR}>
-      <input className="at-input" id={`${id}-url`} type="url" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1/chat/completions"
+    <Field id={`${id}-url`} label="Endpoint URL" description="OpenAI-compatible chat completions. Use HTTPS except on localhost." error={urlOk ? undefined : URL_ERROR}>
+      <input className="at-input" readOnly={!!busy} id={`${id}-url`} type="url" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1/chat/completions"
         value={url} aria-invalid={!urlOk} aria-describedby={`${id}-url-desc${urlOk ? "" : ` ${id}-url-error`}`} onChange={(event) => setUrlDraft(event.target.value)} />
     </Field>
-    <Field id={`${id}-model`} label="Model" description="Model ID sent in each completion request.">
-      <input className="at-input" id={`${id}-model`} type="text" autoComplete="off" spellCheck={false} placeholder="gpt-4.1-mini"
+    <Field id={`${id}-model`} label="Model" description="Use the model ID from your endpoint.">
+      <input className="at-input" readOnly={!!busy} id={`${id}-model`} type="text" autoComplete="off" spellCheck={false} placeholder="gpt-4.1-mini"
         value={model} aria-describedby={`${id}-model-desc`} onChange={(event) => setModelDraft(event.target.value)} />
     </Field>
-    <Field id={`${id}-key`} label="API key" description="Stored on the BB server host only and never shown again."
-      badges={<><span className="at-badge">secret</span>{snapshot.customApiKeySet && <span className="at-badge at-badge--ok">Key saved</span>}</>}>
+    <Field id={`${id}-key`} label="API key" description="Stored only on the BB server."
+      badges={snapshot.customApiKeySet && <span className="at-badge at-badge--ok">Key saved</span>}>
       <div className="at-inline">
-        <input className="at-input" id={`${id}-key`} type="password" autoComplete="off" spellCheck={false}
-          placeholder={snapshot.customApiKeySet ? "Saved on server — enter to replace" : "Optional"}
+        <input className="at-input" readOnly={!!busy} id={`${id}-key`} type="password" autoComplete="off" spellCheck={false}
+          placeholder={snapshot.customApiKeySet ? "Enter to replace" : "Optional"}
           value={key} aria-describedby={`${id}-key-desc`} onChange={(event) => setKey(event.target.value)} />
         {snapshot.customApiKeySet && <button type="button" className="at-btn at-btn--ghost" disabled={!!busy}
           onClick={() => void run("clear", { customApiKey: null }, "Could not clear the API key. Try again.")}>{busy === "clear" ? "Clearing…" : "Clear"}</button>}
@@ -211,7 +208,14 @@ function TitleModelSection() {
 
   const selected = snapshot?.choices.find((choice) => choice.id === snapshot.modelSource);
   const custom = snapshot?.modelSource === "custom";
-  const configured = !!snapshot && (!!snapshot.customUrl || !!snapshot.customModel || snapshot.customApiKeySet);
+  const hasUrl = !!snapshot?.customUrl.trim();
+  const hasModel = !!snapshot?.customModel.trim();
+  const configured = hasUrl && hasModel;
+  const partial = !configured && (hasUrl || hasModel || snapshot?.customApiKeySet);
+  const description = selected && sourceDescription(selected.id);
+  const endpointNote = snapshot?.modelSource !== "automatic"
+    ? "To use this endpoint, select Automatic or Custom endpoint."
+    : partial ? "Automatic skips this endpoint until both URL and model are saved." : undefined;
 
   async function selectSource(modelSource: string) {
     setSaving(true);
@@ -226,24 +230,27 @@ function TitleModelSection() {
   }
 
   let status: { tone: "error" | "warn" | "muted"; text: string } | undefined;
-  if (saveError) status = { tone: "error", text: "Could not save the model source. Refresh the list and try again." };
+  if (saving) status = { tone: "muted", text: "Saving source…" };
+  else if (saveError) status = { tone: "error", text: "Could not save the model source. Refresh the list and try again." };
   else if (loadError) status = { tone: "error", text: snapshot ? "Could not refresh the model sources." : "Could not load the settings. Refresh to try again." };
-  else if (snapshot && !selected) status = { tone: "warn", text: "The selected source is no longer available. Choose another one." };
+  else if (snapshot && !selected) status = { tone: "warn", text: "Choose another source." };
   else if (selected && !selected.status.ready) {
-    const reason = selected.status.message ?? (custom ? "Add an endpoint URL and a model below" : undefined);
-    status = { tone: "warn", text: `${selected.name} is not ready${reason ? `: ${reason.replace(/\.$/, "")}` : ""}.` };
+    const missing = hasUrl ? "a model" : hasModel ? "an endpoint URL" : "an endpoint URL and model";
+    const action = custom ? `Add ${missing} to start checking titles.` : "Choose another source or refresh to check again.";
+    status = { tone: "warn", text: selected.status.message || action };
   } else if (selected?.status.message) status = { tone: "muted", text: selected.status.message };
 
+  const describedBy = [description && `${id}-source-desc`, status && `${id}-source-status`].filter(Boolean).join(" ");
   return <div className="at-card at-divided">
     <div className="at-row">
       <div className="at-field">
         <div className="at-field__text">
           <label className="at-label" htmlFor={`${id}-source`}>Model source</label>
-          <p className="at-desc" id={`${id}-source-desc`}>{sourceDescription(selected, snapshot?.modelSource)}</p>
+          {description && <p className="at-desc" id={`${id}-source-desc`}>{description}</p>}
         </div>
         <div className="at-field__control at-inline">
           <span className="at-select">
-            <select id={`${id}-source`} value={snapshot?.modelSource ?? ""} disabled={!snapshot || saving} aria-describedby={`${id}-source-desc`}
+            <select id={`${id}-source`} value={snapshot?.modelSource ?? ""} disabled={!snapshot || saving} aria-describedby={describedBy || undefined}
               onChange={(event) => void selectSource(event.target.value)}>
               {!snapshot && <option value="">{loading ? "Loading sources…" : "Sources unavailable"}</option>}
               {snapshot && !selected && <option value={snapshot.modelSource}>Unavailable source</option>}
@@ -254,7 +261,7 @@ function TitleModelSection() {
             disabled={refreshing || saving} onClick={() => { setSaveError(false); void refresh(); }}><RefreshIcon /></button>
         </div>
       </div>
-      {status && <p className={`at-status at-status--${status.tone}`} role={status.tone === "error" ? "alert" : "status"}><span className="at-status__dot" aria-hidden="true" />{status.text}</p>}
+      {status && <p id={`${id}-source-status`} className={`at-status at-status--${status.tone}`} role={status.tone === "error" ? "alert" : "status"}><span className="at-status__dot" aria-hidden="true" />{status.text}</p>}
     </div>
     {snapshot && custom && <div className="at-row"><EndpointEditor snapshot={snapshot} update={update} /></div>}
     {snapshot && !custom && <div className="at-row at-row--flush">
@@ -262,10 +269,10 @@ function TitleModelSection() {
         <Chevron open={advanced} />
         <span className="at-disclosure__title">Advanced</span>
         <span className="at-disclosure__meta">Custom endpoint</span>
-        {configured && <span className="at-badge">Configured</span>}
+        {(configured || partial) && <span className="at-badge">{configured ? "Configured" : "Incomplete"}</span>}
       </button>
       <div id={`${id}-advanced`} className="at-disclosure__body" hidden={!advanced}>
-        {advanced && <EndpointEditor snapshot={snapshot} update={update} note="Used first in Automatic mode before BB Cloud and installed AI plugins." />}
+        {advanced && <EndpointEditor snapshot={snapshot} update={update} note={endpointNote} />}
       </div>
     </div>}
   </div>;
@@ -274,7 +281,8 @@ function TitleModelSection() {
 function TitleChecksSection() {
   const id = useId();
   const mounted = useMounted();
-  const { snapshot, loadError, update } = useSettingsStore();
+  const { snapshot, update } = useSettingsStore();
+  const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState<string>();
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -294,6 +302,7 @@ function TitleChecksSection() {
     if (parsed === snapshot.interval) { setDraft(undefined); return; }
     const request = ++saveSeq.current;
     const sent = draft;
+    setSaving(true);
     setError("");
     setSaved(false);
     clearTimeout(savedTimer.current);
@@ -306,20 +315,22 @@ function TitleChecksSection() {
       savedTimer.current = setTimeout(() => { if (mounted.current) setSaved(false); }, SAVED_NOTE_MS);
     } catch {
       if (mounted.current && saveSeq.current === request) setError("Could not save the interval. Try again.");
+    } finally {
+      if (mounted.current && saveSeq.current === request) setSaving(false);
     }
   }
 
-  const message = invalid ? INTERVAL_ERROR : error || (loadError && !snapshot ? "Could not load the settings." : "");
+  const message = invalid ? INTERVAL_ERROR : error;
   return <div className="at-card at-divided">
     <div className="at-row">
       <div className="at-field at-field--compact">
         <div className="at-field__text">
           <label className="at-label" htmlFor={`${id}-interval`}>Recheck interval</label>
-          <p className="at-desc" id={`${id}-interval-desc`}>Human messages between title checks. Default is 10.</p>
+          <p className="at-desc" id={`${id}-interval-desc`}>Only human messages count. Default: 10.</p>
           {message && <p className="at-note at-note--error" id={`${id}-interval-error`} role="alert">{message}</p>}
         </div>
         <div className="at-field__control at-inline">
-          <span className="at-note at-note--ok" role="status">{saved && draft === undefined ? "Saved" : ""}</span>
+          <span className="at-note at-note--ok" role="status">{saving ? "Saving…" : saved && draft === undefined ? "Saved" : ""}</span>
           <input className="at-input at-input--number" id={`${id}-interval`} type="number" inputMode="numeric" min={MIN_INTERVAL} max={MAX_INTERVAL} step={1}
             value={value} disabled={!snapshot} aria-invalid={invalid} aria-describedby={`${id}-interval-desc${message ? ` ${id}-interval-error` : ""}`}
             onChange={(event) => { setDraft(event.target.value); setError(""); }}
@@ -336,6 +347,6 @@ function TitleChecksSection() {
 }
 
 export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "model-source", title: "Title model", description: "Choose which model checks and rewrites thread titles.", component: TitleModelSection });
-  app.slots.settingsSection({ id: "title-checks", title: "Title checks", description: "Control how often Auto Title checks whether a thread title still fits.", component: TitleChecksSection });
+  app.slots.settingsSection({ id: "model-source", title: "Title model", component: TitleModelSection });
+  app.slots.settingsSection({ id: "title-checks", title: "Title checks", component: TitleChecksSection });
 });

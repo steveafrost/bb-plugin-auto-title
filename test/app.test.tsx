@@ -56,8 +56,8 @@ describe("Auto Title settings page", () => {
   it("registers two plain sections without rules in their titles", async () => {
     const registered = await sections();
     expect(registered.map(({ id, title, description }) => ({ id, title, description }))).toEqual([
-      { id: "model-source", title: "Title model", description: "Choose which model checks and rewrites thread titles." },
-      { id: "title-checks", title: "Title checks", description: "Control how often Auto Title checks whether a thread title still fits." },
+      { id: "model-source", title: "Title model", description: undefined },
+      { id: "title-checks", title: "Title checks", description: undefined },
     ]);
   });
 
@@ -93,11 +93,11 @@ describe("Auto Title settings page", () => {
     expect(field(view, "Model").placeholder).toBe("gpt-4.1-mini");
     expect(field(view, "API key").type).toBe("password");
     expect(field(view, "API key").placeholder).toBe("Optional");
-    expect(view.getByText("secret")).toBeTruthy();
+    expect(view.getByText("Stored only on the BB server.")).toBeTruthy();
     expect(view.queryByRole("button", { name: /Advanced/ })).toBeNull();
     expect(view.queryByText(/Used first in Automatic mode/)).toBeNull();
     // The source is not ready until it has a URL and a model.
-    expect(view.getByText("Custom endpoint is not ready: Add an endpoint URL and a model below.")).toBeTruthy();
+    expect(view.getByText("Add an endpoint URL and model to start checking titles.")).toBeTruthy();
     expect((view.getByRole("button", { name: "Save endpoint" }) as HTMLButtonElement).disabled).toBe(true);
 
     type(field(view, "Endpoint URL"), "https://llm.example.com/v1/chat/completions");
@@ -106,16 +106,16 @@ describe("Auto Title settings page", () => {
     await waitFor(() => expect(view.getByText("Saved")).toBeTruthy());
     expect(update).toHaveBeenLastCalledWith({ customUrl: "https://llm.example.com/v1/chat/completions", customModel: "small-model" });
     // The reply carries fresh readiness, so the warning goes away without a refresh.
-    expect(view.queryByText(/is not ready/)).toBeNull();
+    expect(view.queryByText(/to start checking titles/)).toBeNull();
   });
 
-  it("reveals the endpoint fields under Advanced in Automatic mode, with the priority note", async () => {
+  it("reveals the endpoint fields under Advanced in Automatic mode, without repeating the priority note", async () => {
     const { view, update } = await mount(server({ customUrl: "https://llm.example.com/v1/chat/completions", customModel: "small-model" }));
     const advanced = view.getByRole("button", { name: /Advanced/ });
     expect(advanced.textContent).toBe("AdvancedCustom endpointConfigured");
     fireEvent.click(advanced);
     expect(advanced.getAttribute("aria-expanded")).toBe("true");
-    expect(view.getByText("Used first in Automatic mode before BB Cloud and installed AI plugins.")).toBeTruthy();
+    expect(view.getAllByText(/BB Cloud, AI plugins/)).toHaveLength(1);
     expect(field(view, "Endpoint URL").value).toBe("https://llm.example.com/v1/chat/completions");
     expect(field(view, "Model").value).toBe("small-model");
     expect(field(view, "API key").value).toBe("");
@@ -128,6 +128,53 @@ describe("Auto Title settings page", () => {
     fireEvent.click(advanced);
     expect(advanced.getAttribute("aria-expanded")).toBe("false");
     expect(view.queryByLabelText("Endpoint URL")).toBeNull();
+  });
+
+  it("distinguishes saved partial settings from a usable endpoint", async () => {
+    const { view, source } = await mount(server({ customModel: "tiny" }));
+    const advanced = view.getByRole("button", { name: /Advanced/ });
+    expect(advanced.textContent).toContain("Incomplete");
+    fireEvent.click(advanced);
+    expect(view.getByText(/Automatic skips this endpoint/)).toBeTruthy();
+    type(source(), "cloud");
+    await waitFor(() => expect(view.getByText(/To use this endpoint/)).toBeTruthy());
+    type(source(), "custom");
+    const warning = await view.findByText("Add an endpoint URL to start checking titles.");
+    expect(source().getAttribute("aria-describedby")?.split(" ")).toContain(warning.id);
+    expect(field(view, "Model").value).toBe("tiny");
+  });
+
+  it("announces pending saves and prevents edits that would be lost on success", async () => {
+    const backend = server();
+    const { view, source } = await mount(backend);
+    let finish!: () => void;
+    const pending = () => new Promise<void>((resolve) => { finish = resolve; });
+    backend.update.mockImplementationOnce(async () => {
+      await pending();
+      return { ...defaults, modelSource: "custom" };
+    });
+    type(source(), "custom");
+    await waitFor(() => expect(backend.update).toHaveBeenCalledTimes(1));
+    expect(view.getByText("Saving source…")).toBeTruthy();
+    expect(source().disabled).toBe(true);
+    await act(async () => finish());
+    const model = field(view, "Model");
+    model.focus();
+    expect(document.activeElement).toBe(model);
+    type(model, "tiny");
+    backend.update.mockImplementationOnce(async () => {
+      await pending();
+      return { ...defaults, modelSource: "custom", customModel: "tiny" };
+    });
+    fireEvent.submit(view.getByRole("form"));
+    await waitFor(() => expect(backend.update).toHaveBeenCalledTimes(2));
+    expect(view.getByRole("form").getAttribute("aria-busy")).toBe("true");
+    expect(model.readOnly).toBe(true);
+    expect((view.getByText("Saving…") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => finish());
+    expect(model.readOnly).toBe(false);
+    expect(document.activeElement).toBe(model);
+    expect(view.getByText("Add an endpoint URL to start checking titles.")).toBeTruthy();
   });
 
   it("validates the URL inline and saves nothing while it is malformed", async () => {
@@ -157,7 +204,7 @@ describe("Auto Title settings page", () => {
     expect(update).toHaveBeenLastCalledWith({ customUrl: "https://llm.example.com/v1/chat/completions", customModel: "small-model", customApiKey: SECRET });
     // The field is empty again; the page holds no copy of the key.
     expect(field(view, "API key").value).toBe("");
-    expect(field(view, "API key").placeholder).toBe("Saved on server — enter to replace");
+    expect(field(view, "API key").placeholder).toBe("Enter to replace");
     expect(view.container.innerHTML).not.toContain(SECRET);
     expect(view.getByText("Saved")).toBeTruthy();
 
@@ -227,6 +274,7 @@ describe("Auto Title settings page", () => {
     await act(async () => { replies[0]!(); });
     await waitFor(() => expect(replies).toHaveLength(2));
     expect(interval().value).toBe("30");
+    expect(view.getByText("Saving…")).toBeTruthy();
     await act(async () => { replies[1]!(); });
     await waitFor(() => expect(view.getByText("Saved")).toBeTruthy());
     expect(interval().value).toBe("30");
@@ -239,8 +287,8 @@ describe("Auto Title settings page", () => {
     expect([...source().options].map((option) => option.textContent)).toEqual(["Automatic", "Custom endpoint — not ready", "BB Cloud", "Local AI — not ready", "Thread provider"]);
     expect(view.queryByText(/Sign in to Local AI/)).toBeNull();
     fireEvent.change(source(), { target: { value: "plugin:local-ai" } });
-    await waitFor(() => expect(view.getByText("Local AI is not ready: Sign in to Local AI.")).toBeTruthy());
-    expect(view.getByText("Uses the Local AI plugin for every title check.")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("Sign in to Local AI.")).toBeTruthy());
+    expect(view.getByText("Uses only this source, with no automatic fallback.")).toBeTruthy();
     fireEvent.change(source(), { target: { value: "provider" } });
     await waitFor(() => expect(view.getByText("Starts a hidden helper thread for each check.")).toBeTruthy());
 
@@ -262,7 +310,7 @@ describe("Auto Title settings page", () => {
     const Model = model!.component as ComponentType;
     const Checks = checks!.component as ComponentType;
     const view = renderSlot({ component: () => <><Model /><Checks /></> }, {}, { rpc: backend.rpc as never });
-    await waitFor(() => expect(view.getAllByRole("alert").map((node) => node.textContent)).toEqual(["Could not load the settings. Refresh to try again.", "Could not load the settings."]));
+    await waitFor(() => expect(view.getAllByRole("alert").map((node) => node.textContent)).toEqual(["Could not load the settings. Refresh to try again."]));
     const source = () => view.getByLabelText("Model source") as HTMLSelectElement;
     expect(source().disabled).toBe(true);
     expect(source().options[0]!.textContent).toBe("Sources unavailable");
@@ -288,7 +336,7 @@ describe("Auto Title settings page", () => {
 
     backend.set({ modelSource: "plugin:gone" });
     fireEvent.click(view.getByRole("button", { name: "Refresh sources" }));
-    await waitFor(() => expect(view.getByText("The selected source is no longer available. Choose another one.")).toBeTruthy());
+    await waitFor(() => expect(view.getByText("Choose another source.")).toBeTruthy());
     expect(source().selectedOptions[0]!.textContent).toBe("Unavailable source");
   });
 

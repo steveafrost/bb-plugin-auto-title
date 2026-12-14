@@ -597,6 +597,22 @@ describe("Auto Title settings", () => {
     expect(await f.rpc("settings.get")).toMatchObject({ interval: 25 });
   });
 
+  it("keeps edits to migrated settings and the private key across reload", async () => {
+    const f = await fixture([], null, {}, { legacyDbPath: legacyDatabase({ interval: "25", customModel: '"old"' }) });
+    expect(await f.rpc("settings.get")).toMatchObject({ interval: 25, customModel: "old" });
+    sources([{ id: "custom", name: "Custom endpoint", status: { ready: true } }]);
+    const values = { modelSource: "custom", customUrl: "https://api.example.com/v1/chat/completions", customModel: "tiny", interval: 15 };
+    await f.rpc("settings.update", { ...values, customApiKey: SECRET });
+    await f.reload();
+    const snapshot = await f.rpc("settings.get");
+    expect(snapshot).toMatchObject({ ...values, customApiKeySet: true });
+    expect(snapshot).not.toHaveProperty("customApiKey");
+    expect(await f.bb.storage.kv.get(SETTINGS_KEY)).toEqual(values);
+    expect(await serverSettings()).toMatchObject({ ...values, customApiKey: SECRET });
+    expect(statSync(secretFile(f.bb)).mode & 0o777).toBe(0o600);
+    expect(await f.cli("interval")).toMatchObject({ stdout: "Interval: 15 human messages\n" });
+  });
+
   it("falls back to the default for each invalid earlier value and keeps the valid ones", async () => {
     const f = await fixture([], null, {}, {
       legacyDbPath: legacyDatabase({ modelSource: '"not a source"', customUrl: '"ftp://files.example.com"', customModel: "{not json", interval: "0", unknown: '"ignored"' }),

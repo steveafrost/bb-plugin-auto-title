@@ -27,6 +27,8 @@ Auto Title has two sections on its settings page.
 | **Title model** | **Advanced → Custom endpoint** | Endpoint URL, model, and API key of an OpenAI-compatible endpoint. The fields are open when the source is **Custom endpoint**, and behind **Advanced** for every other source. |
 | **Title checks** | **Recheck interval** | Human messages between title checks, from 1 to 100. The default is 10. |
 
+Selecting a source saves it immediately. Press Enter or leave the interval field to save it. For a custom endpoint, enter both the URL and model and choose **Save endpoint**. Automatic skips incomplete endpoints.
+
 The API key is stored in a file on the BB server host that only the server user can read. The settings page shows whether a key is saved, and can replace or clear it, but never receives the key. A changed interval applies to new messages only.
 
 Settings from 0.4 and earlier, and a saved API key, move over on the first start after the upgrade. An earlier interval above 100 becomes 100.

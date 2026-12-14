@@ -13,21 +13,22 @@
   --at-radius-sm: var(--radius-md, 0.375rem);
   container: at-settings / inline-size;
   box-sizing: border-box;
-  padding: 14px 16px;
+  padding: 0.875rem 1rem;
   border: 1px solid var(--at-line);
   border-radius: var(--radius-lg, 0.5rem);
   background: var(--card);
   color: var(--at-text);
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: var(--text-sm, 0.8125rem);
+  line-height: var(--text-sm--line-height, 1.5);
+  overflow-wrap: anywhere;
 }
 .at-card *,
 .at-card *::before,
 .at-card *::after { box-sizing: border-box; }
 
 /* Rows with a hairline between them, like BB's own settings lists. */
-.at-divided > .at-row { padding: 12px 0; }
+.at-divided > .at-row { padding: 0.625rem 0; }
 .at-divided > .at-row:first-child { padding-top: 0; }
 .at-divided > .at-row:last-child { padding-bottom: 0; }
 .at-divided > .at-row + .at-row { border-top: 1px solid var(--at-line); }
@@ -35,25 +36,26 @@
 .at-divided > .at-row--flush:last-child { margin-bottom: -6px; }
 
 .at-field { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-.at-field--compact { align-items: center; }
+.at-field--compact,
+.at-field:has(select) { align-items: center; }
 .at-field__text { flex: 1 1 0; min-width: 0; }
 .at-field__head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.at-field__control { flex: 0 1 300px; min-width: 0; }
+.at-field__control { flex: 0 1 48%; min-width: 0; }
 .at-field--compact .at-field__control,
 .at-field__control.at-inline { flex: 0 0 auto; }
 .at-inline { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .at-inline > .at-input { flex: 1 1 auto; }
 
 .at-label { color: var(--at-text); font-weight: 400; }
-.at-desc { margin: 2px 0 0; color: color-mix(in oklab, var(--at-faint) 82%, transparent); font-size: 12px; line-height: 1.4; }
-.at-note { margin: 4px 0 0; font-size: 12px; line-height: 1.4; }
+.at-desc { margin: 2px 0 0; color: color-mix(in oklab, var(--at-faint) 75%, transparent); font-size: var(--text-xs, 0.75rem); line-height: 1.375; }
+.at-note { margin: 4px 0 0; font-size: var(--text-xs, 0.75rem); line-height: 1.375; }
 .at-note:empty { display: none; }
 .at-note--error { color: var(--at-fail); }
 .at-note--ok { color: var(--at-ok); }
 .at-inline > .at-note,
 .at-actions > .at-note { margin: 0; }
 
-.at-status { display: flex; align-items: baseline; gap: 7px; margin: 10px 0 0; font-size: 12px; line-height: 1.4; }
+.at-status { display: flex; align-items: baseline; gap: 7px; margin: 10px 0 0; font-size: var(--text-xs, 0.75rem); line-height: 1.375; }
 .at-status__dot { flex: none; width: 6px; height: 6px; border-radius: 999px; background: currentColor; transform: translateY(-1px); }
 .at-status--muted { color: var(--at-faint); }
 .at-status--warn { color: var(--at-warn); }
@@ -62,12 +64,12 @@
 .at-input,
 .at-select > select {
   width: 100%;
-  height: 30px;
+  height: 2rem;
   margin: 0;
   padding: 0 9px;
-  border: 1px solid var(--at-line);
+  border: 1px solid var(--input, var(--at-line));
   border-radius: var(--at-radius-sm);
-  background: var(--background);
+  background: transparent;
   color: var(--at-text);
   font: inherit;
   line-height: 1.2;
@@ -78,10 +80,11 @@
 .at-select > select:disabled { opacity: 0.6; }
 .at-input--number { flex: none; width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
 .at-inline > .at-input--number { flex: none; }
-.at-suffix { color: var(--at-faint); font-size: 12px; }
+.at-suffix { color: var(--at-faint); font-size: var(--text-xs, 0.75rem); }
 
 .at-select { position: relative; display: inline-flex; min-width: 0; max-width: 100%; }
-.at-select > select { width: 210px; max-width: 100%; padding-right: 28px; appearance: none; cursor: pointer; text-overflow: ellipsis; }
+.at-select > select { field-sizing: content; width: auto; max-width: 16rem; padding: 0 28px 0 8px; border-color: transparent; appearance: none; cursor: pointer; text-overflow: ellipsis; }
+.at-select > select:hover:not(:disabled) { background: var(--state-hover, var(--at-fill)); }
 .at-select > select:disabled { cursor: default; }
 .at-select::after {
   content: "";
@@ -125,7 +128,7 @@
   background: transparent;
   color: var(--at-text);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--text-xs, 0.75rem);
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -144,7 +147,7 @@
   border-radius: 4px;
   background: color-mix(in oklab, var(--at-fill) 40%, transparent);
   color: var(--at-faint);
-  font-size: 11px;
+  font-size: var(--text-2xs, 0.6875rem);
   line-height: 1;
 }
 .at-badge--ok { border-color: color-mix(in oklab, var(--success) 35%, transparent); background: color-mix(in oklab, var(--success) 12%, transparent); color: var(--at-ok); }
@@ -157,7 +160,8 @@
 .at-disclosure {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
+  flex-wrap: wrap;
   width: calc(100% + 12px);
   min-height: 32px;
   margin: 0 -6px;
@@ -171,21 +175,22 @@
   cursor: pointer;
 }
 .at-disclosure:hover { background: color-mix(in oklab, var(--at-fill) 60%, transparent); }
-.at-disclosure__meta { color: var(--at-faint); font-size: 12px; }
+.at-disclosure__meta { color: var(--at-faint); font-size: var(--text-xs, 0.75rem); }
 .at-chevron { flex: none; width: 14px; height: 14px; color: var(--at-muted); }
 .at-disclosure__body:not([hidden]) { padding: 10px 0 12px; }
 
-.at-card :is(input, select, button):focus-visible { outline: 2px solid var(--at-accent); outline-offset: 1px; }
+.at-card :is(input, select, button):focus-visible { outline: 2px solid var(--ring, var(--at-accent)); outline-offset: 1px; }
 
 /* Narrow panes: the control moves under its label. */
-@container at-settings (max-width: 560px) {
-  .at-field { flex-direction: column; align-items: stretch; gap: 8px; }
+@container at-settings (width < 30rem) {
+  .at-field, .at-field:has(select) { flex-direction: column; align-items: stretch; gap: 8px; }
   .at-field__control,
   .at-field--compact .at-field__control,
   .at-field__control.at-inline { flex: 0 0 auto; width: 100%; }
   .at-select { flex: 1 1 auto; }
-  .at-select > select { width: 100%; min-width: 0; }
+  .at-select > select { width: 100%; max-width: 100%; min-width: 0; border-color: var(--input, var(--at-line)); }
   .at-actions { flex-wrap: wrap; }
+  .at-actions > .at-note:not(:empty) { flex-basis: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
