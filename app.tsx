@@ -92,7 +92,7 @@ function useMounted() {
 
 function sourceDescription(source: string) {
   if (source === "automatic") return "Tries your custom endpoint first, then BB Cloud, AI plugins and the thread provider.";
-  if (source === "provider") return "Runs a small model in a hidden helper thread. Provider fees may apply.";
+  if (source === "provider") return "Runs a model the thread provider offers in a hidden helper thread. Provider fees may apply.";
   return "Uses only this source, with no automatic fallback.";
 }
 

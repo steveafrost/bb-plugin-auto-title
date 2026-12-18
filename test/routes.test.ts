@@ -32,19 +32,20 @@ function fixture(settings: Partial<ModelSettings> = {}) {
   const provider: Record<string, unknown> = { id: target.providerId, available: true, capabilities: { permissionModes: ["full"] } };
   const models: Record<string, unknown>[] = [{ id: "large" }, { id: "test-mini" }];
   const get = vi.fn(async (_args: unknown): Promise<Record<string, unknown>> => ({ status: "idle", deletedAt: null, archivedAt: null, hasPendingInteraction: false }));
+  const output = vi.fn(async (_args: unknown) => ({ output: replace }));
   const catalog = { models, permissionCeiling: "full" };
   const listProviders = vi.fn(async (_args: unknown) => [provider]);
   const listModels = vi.fn(async (_args: unknown) => catalog);
   const sdk = {
     plugins: { experimental_discoverRpc: discover, callRpc },
     system: { aiServices }, environments: { get: async () => ({ hostId: "host" }) }, providers: { list: listProviders, models: listModels },
-    threads: { spawn, stop, delete: remove, get, output: async () => ({ output: replace }) },
+    threads: { spawn, stop, delete: remove, get, output },
   };
   const warn = vi.fn<(message: string) => void>();
   const api = { pluginId: "auto-title", sdk, storage: { kv: {} }, log: { info: vi.fn(), warn } } as unknown as BbPluginApi;
   const current = { modelSource: "automatic", customUrl: "", customModel: "", ...settings };
   const routes = createRoutes(api, async () => current);
-  return { routes, calls, callRpc, cloud, catalog, listProviders, listModels, spawn, stop, remove, discover, aiServices, provider, models, get, warn, api, settings: current };
+  return { routes, calls, callRpc, cloud, catalog, listProviders, listModels, spawn, stop, remove, discover, aiServices, provider, models, get, output, warn, api, settings: current };
 }
 
 it("tries custom, Cloud, and ranked ready plugins in order, skipping self and failures", async () => {
@@ -204,6 +205,7 @@ it("removes a helper whose spawn lands after the caller aborted, and one that fa
   expect(f.get).not.toHaveBeenCalled();
   expect(f.remove).toHaveBeenCalledExactlyOnceWith({ threadId: "late", childThreadsConfirmed: true });
   expect(f.routes.isActiveHelper("late")).toBe(false);
+  f.models.splice(0, f.models.length, { id: "test-mini" });
   f.get.mockResolvedValueOnce({ status: "error", deletedAt: null, archivedAt: null });
   await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
   expect(f.remove).toHaveBeenLastCalledWith({ threadId: "helper", childThreadsConfirmed: true });
@@ -371,9 +373,48 @@ it("matches a small model on its model name and passes that name to the helper",
   expect(f.spawn.mock.lastCall![0]).toMatchObject({ model: "vendor/tiny-haiku" });
 });
 
+it("uses any thread-selectable model when no small model is listed", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "other", model: "vendor/other" });
+  await f.routes.complete(input, signal(), target);
+  expect(f.spawn.mock.lastCall![0]).toMatchObject({ model: "vendor/large" });
+});
+
+it("tries another thread-selectable model when a helper fails", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });
+  f.spawn.mockImplementation(async (args) => ({ id: `helper-${(args as { model: string }).model}` }));
+  f.get.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/mini"
+    ? { status: "error", deletedAt: null, archivedAt: null }
+    : { status: "idle", deletedAt: null, archivedAt: null });
+  expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
+  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/mini", "vendor/large"]);
+  expect(f.remove).toHaveBeenCalledTimes(2);
+});
+
+it("tries the next thread-selectable model when a helper returns an invalid verdict", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });
+  f.spawn.mockImplementation(async (args) => ({ id: `helper-${(args as { model: string }).model}` }));
+  f.output.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/mini"
+    ? { output: "not a verdict" }
+    : { output: replace });
+  expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
+  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/mini", "vendor/large"]);
+});
+
+it("fails when the thread provider lists no model", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.length = 0;
+  await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
+  expect(f.spawn).not.toHaveBeenCalled();
+  expect(f.warn).toHaveBeenLastCalledWith("Auto Title route provider failed: No model available on the thread provider");
+});
+
 it("stops the helper at once when it is archived or waits for an answer", async () => {
   for (const state of [{ archivedAt: 1 }, { hasPendingInteraction: true }]) {
     const f = fixture({ modelSource: "provider" });
+    f.models.splice(0, f.models.length, { id: "test-mini" });
     f.get.mockResolvedValue({ status: "active", deletedAt: null, archivedAt: null, hasPendingInteraction: false, ...state });
     await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
     expect(f.get).toHaveBeenCalledTimes(1);

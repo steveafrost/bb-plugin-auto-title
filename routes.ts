@@ -61,7 +61,7 @@ const timedOut = (error: unknown) => error instanceof Error && (error.name === "
 const SAFE_REASONS = new Set(["Custom completion failed", "Custom completion returned an invalid response", "Custom model is not configured",
   "Cloud completion failed", "No fast chat model", "Expected replacement", "Invalid title verdict", "Helper did not complete",
   "Provider helper could not start", "No host available for an isolated provider helper",
-  "Provider does not offer an automatic helper permission mode", "No small model available on the thread provider"]);
+  "Provider does not offer an automatic helper permission mode", "No model available on the thread provider"]);
 
 /**
  * A short reason for the log: no model output, prompt, or remote payload. An
@@ -153,51 +153,73 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
     const automatic = modes.includes("auto") && (explicit || ceiling === "auto" || ceiling === "full");
     const permissionMode = automatic ? "auto" : explicit && modes.includes("accept-edits") ? "accept-edits" : explicit && modes.includes("full") ? "full" : null;
     if (!permissionMode) throw new Error("Provider does not offer an automatic helper permission mode");
+    const helperPermissionMode = permissionMode;
+    // Prefer a small model, then use any other model the provider offers to threads.
+    const models = catalog.models;
+    if (!models.length) throw new Error("No model available on the thread provider");
     const SMALL = /(?:^|[-./])(?:haiku|mini|flash|nano|small)(?:[-./]|$)/i;
-    const candidates = catalog.models.filter((model) => SMALL.test(model.model ?? model.id) || SMALL.test(model.id));
-    const small = candidates.find((model) => model.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none")) ?? candidates[0];
-    if (!small) throw new Error("No small model available on the thread provider");
+    const isSmall = (model: (typeof models)[number]) => SMALL.test(model.model ?? model.id) || SMALL.test(model.id);
+    const hasNone = (model: (typeof models)[number]) => model.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none") ?? false;
+    // Keep catalog order except for the default model and small models that can turn reasoning off.
+    const small = models.filter(isSmall).sort((a, b) => Number(hasNone(b)) - Number(hasNone(a)));
+    const others = models.filter((model) => !isSmall(model)).sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    const candidates = [...small, ...others];
     // Ask only for a reasoning level the provider lists.
     const levels = provider?.reasoningLevels?.map((level) => level.id) ?? [];
-    const wantsNone = small.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none") ?? false;
-    const reasoningLevel = levels.length === 0 ? (wantsNone ? "none" : "low")
-      : wantsNone && levels.includes("none") ? "none" : levels.includes("low") ? "low" : levels[0];
-    signal.throwIfAborted();
-    // No workspace or parent notifications; the explicit title bypasses BB's title service.
-    const spawning = threads.spawn({ projectId: PERSONAL_PROJECT, environment,
-      providerId: thread.providerId, model: small.model ?? small.id, ...(reasoningLevel ? { reasoningLevel } : {}), permissionMode, origin: "plugin", originPluginId: pluginId,
-      visibility: "hidden", title: helperTitle, parentNotifications: "off", pluginMetadata: { helper: true },
-      ...(thread.archivedAt === null ? { lifecycleOwnerThreadId: thread.id } : {}), prompt: `Do not call any tools. Reply only with the title verdict.\n\n${prompt}` }).then((spawned) => {
-      activeHelpers.add(spawned.id);
-      return spawned;
-    }, (error: unknown) => {
-      const code = z.object({ status: z.number() }).safeParse(error);
-      bb.log.warn(`Auto Title provider helper could not start${code.success ? ` (HTTP ${code.data.status})` : ""}`);
-      throw new Error("Provider helper could not start");
-    });
-    let child: Awaited<typeof spawning>;
-    try { child = await bounded(signal, () => spawning); } catch (error) {
-      // The budget ended first: remove the helper when the spawn does land.
-      // Wait a short time for that, so the caller normally sees it gone.
-      await bounded(AbortSignal.timeout(CLEANUP_TIMEOUT), () => spawning.then((late) => removeHelper(late.id), () => {})).catch(() => {});
-      throw error;
-    }
-    try {
-      signal.throwIfAborted();
-      bb.log.info(`Auto Title started hidden provider helper ${child.id}`);
-      for (;;) {
-        const current = await bounded(signal, () => threads.get({ threadId: child.id, signal }));
-        // An archived helper, or one that waits for an answer, can never finish.
-        // The SDK 0.6.157 types do not list `hasPendingInteraction` on this DTO; BB 0.52 sends it.
-        const waiting = (current as { hasPendingInteraction?: boolean }).hasPendingInteraction === true;
-        if (current.status === "error" || current.deletedAt != null || current.archivedAt != null || waiting) throw new Error("Helper did not complete");
-        if (current.status === "idle") {
-          const result = await bounded(signal, () => threads.output({ threadId: child.id, signal }));
-          return result.output ?? "";
-        }
-        await sleep(300, signal);
+    async function runHelper(model: string, reasoningLevel: string | undefined) {
+      // No workspace or parent notifications; the explicit title bypasses BB's title service.
+      const spawning = threads.spawn({ projectId: PERSONAL_PROJECT, environment,
+        providerId: thread.providerId, model, ...(reasoningLevel ? { reasoningLevel } : {}), permissionMode: helperPermissionMode, origin: "plugin", originPluginId: pluginId,
+        visibility: "hidden", title: helperTitle, parentNotifications: "off", pluginMetadata: { helper: true },
+        ...(thread.archivedAt === null ? { lifecycleOwnerThreadId: thread.id } : {}), prompt: `Do not call any tools. Reply only with the title verdict.\n\n${prompt}` }).then((spawned) => {
+        activeHelpers.add(spawned.id);
+        return spawned;
+      }, (error: unknown) => {
+        const code = z.object({ status: z.number() }).safeParse(error);
+        bb.log.warn(`Auto Title provider helper could not start${code.success ? ` (HTTP ${code.data.status})` : ""}`);
+        throw new Error("Provider helper could not start");
+      });
+      let child: Awaited<typeof spawning>;
+      try { child = await bounded(signal, () => spawning); } catch (error) {
+        // The budget ended first: remove the helper when the spawn does land.
+        // Wait a short time for that, so the caller normally sees it gone.
+        await bounded(AbortSignal.timeout(CLEANUP_TIMEOUT), () => spawning.then((late) => removeHelper(late.id), () => {})).catch(() => {});
+        throw error;
       }
-    } finally { await removeHelper(child.id); }
+      try {
+        signal.throwIfAborted();
+        bb.log.info(`Auto Title started hidden provider helper ${child.id}`);
+        for (;;) {
+          const current = await bounded(signal, () => threads.get({ threadId: child.id, signal }));
+          // An archived helper, or one that waits for an answer, can never finish.
+          // The SDK 0.6.157 types do not list `hasPendingInteraction` on this DTO; BB 0.52 sends it.
+          const waiting = (current as { hasPendingInteraction?: boolean }).hasPendingInteraction === true;
+          if (current.status === "error" || current.deletedAt != null || current.archivedAt != null || waiting) throw new Error("Helper did not complete");
+          if (current.status === "idle") {
+            const result = await bounded(signal, () => threads.output({ threadId: child.id, signal }));
+            const output = result.output ?? "";
+            try { parseDecision(output); } catch { throw new Error("Invalid title verdict"); }
+            return output;
+          }
+          await sleep(300, signal);
+        }
+      } finally { await removeHelper(child.id); }
+    }
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      // Ask only for a reasoning level the provider lists for this model.
+      const wantsNone = hasNone(candidate);
+      const reasoningLevel = levels.length === 0 ? (wantsNone ? "none" : "low")
+        : wantsNone && levels.includes("none") ? "none" : levels.includes("low") ? "low" : levels[0];
+      signal.throwIfAborted();
+      try {
+        return await runHelper(candidate.model ?? candidate.id, reasoningLevel);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        lastError = error;
+      }
+    }
+    throw lastError ?? new Error("No model available on the thread provider");
   }
 
   async function choices(signal: AbortSignal) {
