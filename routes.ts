@@ -157,16 +157,10 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       : automaticMode;
     if (!permissionMode) throw new Error("Provider does not offer an automatic helper permission mode");
     const helperPermissionMode = permissionMode;
-    // Prefer a small model, then use any other model the provider offers to threads.
-    const models = catalog.models;
-    if (!models.length) throw new Error("No model available on the thread provider");
-    const SMALL = /(?:^|[-./])(?:haiku|mini|flash|nano|small)(?:[-./]|$)/i;
-    const isSmall = (model: (typeof models)[number]) => SMALL.test(model.model ?? model.id) || SMALL.test(model.id);
-    const hasNone = (model: (typeof models)[number]) => model.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none") ?? false;
-    // Keep catalog order except for the default model and small models that can turn reasoning off.
-    const small = models.filter(isSmall).sort((a, b) => Number(hasNone(b)) - Number(hasNone(a)));
-    const others = models.filter((model) => !isSmall(model)).sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
-    const candidates = [...small, ...others];
+    // Use the thread models in the provider's listed order.
+    const candidates = catalog.models;
+    if (!candidates.length) throw new Error("No model available on the thread provider");
+    const hasNone = (model: (typeof candidates)[number]) => model.supportedReasoningEfforts?.some((effort) => effort.reasoningEffort === "none") ?? false;
     // Ask only for a reasoning level the provider lists.
     const levels = provider?.reasoningLevels?.map((level) => level.id) ?? [];
     async function runHelper(model: string, reasoningLevel: string | undefined) {

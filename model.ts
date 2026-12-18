@@ -6,7 +6,11 @@ Name the sustained goal of the thread, not the newest request. Keep a title that
 Return only one JSON object: {"verdict":"keep","title":null} or {"verdict":"replace","title":"A concise specific title"}. A new title is one line, 2–8 words, at most 48 characters, in the user's language. No emoji, quotes, or Markdown.`;
 
 const responseSchema = z.discriminatedUnion("verdict", [
-  z.strictObject({ verdict: z.literal("keep"), title: z.null() }),
+  z.strictObject({
+    verdict: z.literal("keep"),
+    // Models often repeat the current title with a keep verdict; discard it.
+    title: z.string().max(500).nullable().optional().transform(() => null),
+  }),
   z.strictObject({
     verdict: z.literal("replace"),
     title: z.string().max(500).transform(formatTitle).pipe(z.string().min(1)),

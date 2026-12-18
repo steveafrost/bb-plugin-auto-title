@@ -83,7 +83,7 @@ it("does not start a helper on first-title calls; otherwise isolates and removes
   await expect(f.routes.complete(input, signal())).rejects.toThrow("No title model");
   expect(f.spawn).not.toHaveBeenCalled();
   expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
-  expect(f.spawn).toHaveBeenCalledWith(expect.objectContaining({ model: "test-mini", originPluginId: "auto-title", visibility: "hidden", title: "Auto Title helper", parentNotifications: "off", pluginMetadata: { helper: true } }));
+  expect(f.spawn).toHaveBeenCalledWith(expect.objectContaining({ model: "large", originPluginId: "auto-title", visibility: "hidden", title: "Auto Title helper", parentNotifications: "off", pluginMetadata: { helper: true } }));
   expect(f.stop).toHaveBeenCalledWith({ threadId: "helper" });
   expect(f.remove).toHaveBeenCalledWith({ threadId: "helper", childThreadsConfirmed: true });
 });
@@ -107,6 +107,7 @@ it("validates custom URLs and never includes API keys or remote error bodies in 
 
 it("accepts one wrapped verdict but not multiple objects or loose prose", () => {
   expect(parseDecision(`Result:\n\`\`\`json\n${replace}\n\`\`\``)).toMatchObject({ verdict: "replace" });
+  expect(parseDecision('{"verdict":"keep","title":"Current title"}')).toEqual({ verdict: "keep", title: null });
   for (const raw of ["Looks fine", `${replace}\n${replace}`, '{"verdict":"replace"}', '{"verdict":"replace","title":""}']) expect(() => parseDecision(raw)).toThrow();
 });
 
@@ -139,7 +140,7 @@ it("asks the helper only for a reasoning level its provider lists", async () => 
   const level = async (levels: string[] | undefined, efforts?: string[]) => {
     const f = fixture({ modelSource: "provider" });
     if (levels) f.provider.reasoningLevels = levels.map((id) => ({ id, label: id }));
-    if (efforts) f.models[1]!.supportedReasoningEfforts = efforts.map((reasoningEffort) => ({ reasoningEffort }));
+    if (efforts) f.models[0]!.supportedReasoningEfforts = efforts.map((reasoningEffort) => ({ reasoningEffort }));
     await f.routes.complete(input, signal(), target);
     return (f.spawn.mock.lastCall![0] as { reasoningLevel?: string }).reasoningLevel;
   };
@@ -380,41 +381,35 @@ it("starts an Automatic helper only in auto mode, and not when the host clamps t
   expect(await run("accept-edits", "provider")).toBe("auto");
 });
 
-it("matches a small model on its model name and passes that name to the helper", async () => {
+it("uses the first listed thread model and accepts a keep verdict with its title", async () => {
   const f = fixture({ modelSource: "provider" });
   f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/tiny-haiku" });
-  await f.routes.complete(input, signal(), target);
-  expect(f.spawn.mock.lastCall![0]).toMatchObject({ model: "vendor/tiny-haiku" });
+  f.output.mockResolvedValue({ output: '{"verdict":"keep","title":"Current title"}' });
+  expect(await f.routes.complete('{"title":"Current title","force":false,"messages":["same goal"]}', signal(), target)).toEqual({ verdict: "keep", title: null });
+  expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: "vendor/large" }));
 });
 
-it("uses any thread-selectable model when no small model is listed", async () => {
-  const f = fixture({ modelSource: "provider" });
-  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "other", model: "vendor/other" });
-  await f.routes.complete(input, signal(), target);
-  expect(f.spawn.mock.lastCall![0]).toMatchObject({ model: "vendor/large" });
-});
-
-it("tries another thread-selectable model when a helper fails", async () => {
+it("tries the next listed thread model when a helper fails", async () => {
   const f = fixture({ modelSource: "provider" });
   f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });
   f.spawn.mockImplementation(async (args) => ({ id: `helper-${(args as { model: string }).model}` }));
-  f.get.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/mini"
+  f.get.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/large"
     ? { status: "error", deletedAt: null, archivedAt: null }
     : { status: "idle", deletedAt: null, archivedAt: null });
   expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
-  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/mini", "vendor/large"]);
+  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/large", "vendor/mini"]);
   expect(f.remove).toHaveBeenCalledTimes(2);
 });
 
-it("tries the next thread-selectable model when a helper returns an invalid verdict", async () => {
+it("tries the next listed thread model when a helper returns an invalid verdict", async () => {
   const f = fixture({ modelSource: "provider" });
   f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });
   f.spawn.mockImplementation(async (args) => ({ id: `helper-${(args as { model: string }).model}` }));
-  f.output.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/mini"
+  f.output.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/large"
     ? { output: "not a verdict" }
     : { output: replace });
   expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
-  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/mini", "vendor/large"]);
+  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/large", "vendor/mini"]);
 });
 
 it("fails when the thread provider lists no model", async () => {
