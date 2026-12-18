@@ -401,6 +401,17 @@ it("tries the next listed thread model when a helper fails", async () => {
   expect(f.remove).toHaveBeenCalledTimes(2);
 });
 
+it("tries the next listed thread model when a forced retitle gets a keep verdict", async () => {
+  const f = fixture({ modelSource: "provider" });
+  f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });
+  f.spawn.mockImplementation(async (args) => ({ id: `helper-${(args as { model: string }).model}` }));
+  f.output.mockImplementation(async (args) => (args as { threadId: string }).threadId === "helper-vendor/large"
+    ? { output: '{"verdict":"keep","title":"Old title"}' }
+    : { output: replace });
+  expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
+  expect(f.spawn.mock.calls.map(([args]) => (args as { model: string }).model)).toEqual(["vendor/large", "vendor/mini"]);
+});
+
 it("tries the next listed thread model when a helper returns an invalid verdict", async () => {
   const f = fixture({ modelSource: "provider" });
   f.models.splice(0, f.models.length, { id: "large", model: "vendor/large" }, { id: "opaque-1", model: "vendor/mini" });

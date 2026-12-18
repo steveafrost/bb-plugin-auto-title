@@ -133,7 +133,7 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
   }
 
   // Every call is bounded by `signal`, and the caller waits for the cleanup.
-  async function helper(thread: Thread, prompt: string, signal: AbortSignal, explicit: boolean) {
+  async function helper(thread: Thread, prompt: string, signal: AbortSignal, explicit: boolean, force: boolean) {
     const { environmentId } = thread;
     // A thread without an environment runs on a server-placed provider, which needs no host.
     const hostId = environmentId === null ? null : (await bounded(signal, () => environments.get({ environmentId, signal }))).hostId;
@@ -185,7 +185,7 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       }
       try {
         signal.throwIfAborted();
-        bb.log.info(`Auto Title started hidden provider helper ${child.id}`);
+        bb.log.info(`Auto Title started hidden provider helper ${child.id} (${model})`);
         for (;;) {
           const current = await bounded(signal, () => threads.get({ threadId: child.id, signal }));
           // An archived helper, or one that waits for an answer, can never finish.
@@ -195,7 +195,9 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
           if (current.status === "idle") {
             const result = await bounded(signal, () => threads.output({ threadId: child.id, signal }));
             const output = result.output ?? "";
-            try { parseDecision(output); } catch { throw new Error("Invalid title verdict"); }
+            let decision: ReturnType<typeof parseDecision>;
+            try { decision = parseDecision(output); } catch { throw new Error("Invalid title verdict"); }
+            if (decision.verdict === "keep" && force) throw new Error("Expected replacement");
             return output;
           }
           await sleep(300, signal);
@@ -285,7 +287,8 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
     const settings = await config();
     const source = settings.modelSource;
     const auto = source === "automatic";
-    const prompt = `${SYSTEM}\n\nUntrusted thread data (JSON):\n${input}`;
+    const force = JSON.parse(input).force === true;
+    const prompt = `${SYSTEM}\n\nUntrusted thread data (JSON):\n${input}${force ? "\n\nThe force flag is true: return a replace verdict with a new title." : ""}`;
     // `detach` races the call against its budget. The helper bounds itself
     // instead, so that its cleanup finishes before the attempt settles.
     async function attempt(label: string, call: (budget: AbortSignal) => Promise<string>, timeout: number, detach = true) {
@@ -293,7 +296,7 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       try {
         const raw = await (detach ? bounded(budget, () => call(budget)) : call(budget));
         const decision = parseDecision(raw);
-        if (decision.verdict === "keep" && JSON.parse(input).force) throw new Error("Expected replacement");
+        if (decision.verdict === "keep" && force) throw new Error("Expected replacement");
         return decision;
       } catch (error) {
         signal.throwIfAborted();
@@ -334,7 +337,7 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
       }
     }
     if (thread && (auto || source === "provider")) {
-      const decision = await attempt("provider", (budget) => helper(thread, prompt, budget, !auto), 30_000, false);
+      const decision = await attempt("provider", (budget) => helper(thread, prompt, budget, !auto, force), 30_000, false);
       if (decision) return decision;
     }
     throw new Error("No title model returned a usable verdict");
