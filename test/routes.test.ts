@@ -88,11 +88,11 @@ it("does not start a helper on first-title calls; otherwise isolates and removes
   expect(f.remove).toHaveBeenCalledWith({ threadId: "helper", childThreadsConfirmed: true });
 });
 
-it("does not elevate a helper to full permissions in Automatic", async () => {
+it("uses full permissions for an Automatic helper when the provider offers no automatic mode", async () => {
   const f = fixture();
   f.callRpc.mockRejectedValue(new Error("Fast sources unavailable"));
-  await expect(f.routes.complete(input, signal(), target)).rejects.toThrow("No title model");
-  expect(f.spawn).not.toHaveBeenCalled();
+  expect(await f.routes.complete(input, signal(), target)).toMatchObject({ verdict: "replace" });
+  expect(f.spawn).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "full" }));
 });
 
 it("validates custom URLs and never includes API keys or remote error bodies in failures", async () => {
@@ -343,12 +343,26 @@ it("starts a helper for a thread without an environment only on a server-placed 
   expect(f.listProviders.mock.lastCall![0]).not.toHaveProperty("hostId");
   expect(f.listModels.mock.lastCall![0]).not.toHaveProperty("hostId");
 
-  // Automatic never runs a server provider that offers only full permissions.
+  // Automatic runs a server-placed provider with full permissions when the host allows full.
   const auto = fixture();
   auto.provider.placement = "server";
   auto.callRpc.mockRejectedValue(new Error("Fast sources unavailable"));
-  await expect(auto.routes.complete(input, signal(), hostless)).rejects.toThrow("No title model");
-  expect(auto.spawn).not.toHaveBeenCalled();
+  expect(await auto.routes.complete(input, signal(), hostless)).toMatchObject({ verdict: "replace" });
+  expect(auto.spawn.mock.lastCall![0]).toMatchObject({ permissionMode: "full" });
+});
+
+it("uses full for an Automatic helper when the provider offers only full and the host allows full", async () => {
+  const run = async (ceiling: string) => {
+    const f = fixture();
+    (f.provider.capabilities as { permissionModes: string[] }).permissionModes = ["full"];
+    f.catalog.permissionCeiling = ceiling;
+    f.callRpc.mockRejectedValue(new Error("Fast sources unavailable"));
+    await f.routes.complete(input, signal(), target).catch(() => {});
+    return (f.spawn.mock.lastCall?.[0] as { permissionMode?: string } | undefined)?.permissionMode;
+  };
+  expect(await run("full")).toBe("full");
+  expect(await run("auto")).toBeUndefined();
+  expect(await run("accept-edits")).toBeUndefined();
 });
 
 it("starts an Automatic helper only in auto mode, and not when the host clamps that mode", async () => {

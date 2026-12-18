@@ -148,10 +148,13 @@ export function createRoutes(bb: BbPluginApi, config: () => Promise<ModelSetting
     // The Personal project keeps the helper out of the thread's project checkout.
     const environment = hostId ? { type: "host" as const, hostId, workspace: { type: "personal" as const } } : { type: "project-default" as const };
     const modes = provider?.capabilities.permissionModes ?? [];
-    // Automatic starts a helper only in "auto" mode, and only when the host does not clamp that mode lower.
+    // Automatic uses "auto" when offered, or "full" when it is the provider's only mode at or above "auto" and the host allows it.
     const ceiling: string = catalog.permissionCeiling;
-    const automatic = modes.includes("auto") && (explicit || ceiling === "auto" || ceiling === "full");
-    const permissionMode = automatic ? "auto" : explicit && modes.includes("accept-edits") ? "accept-edits" : explicit && modes.includes("full") ? "full" : null;
+    const automaticMode = modes.includes("auto") && (ceiling === "auto" || ceiling === "full") ? "auto"
+      : modes.includes("full") && ceiling === "full" ? "full" : null;
+    const permissionMode = explicit
+      ? (modes.includes("auto") ? "auto" : modes.includes("accept-edits") ? "accept-edits" : modes.includes("full") ? "full" : null)
+      : automaticMode;
     if (!permissionMode) throw new Error("Provider does not offer an automatic helper permission mode");
     const helperPermissionMode = permissionMode;
     // Prefer a small model, then use any other model the provider offers to threads.
